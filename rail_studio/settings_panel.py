@@ -1,7 +1,7 @@
 """Tk form for signed single-section motion. Conversion never contacts the PLC."""
 import tkinter as tk
 from tkinter import ttk
-from rail_studio.limits import PAIRS,DISTANCE,SPEED,solve
+from rail_studio.limits import PAIRS,DISTANCE,SPEED,TIME,solve
 from rail_studio.original_control import Task
 from rail_studio.experiment import Move
 from rail_studio.calibration import NOMINAL
@@ -28,12 +28,13 @@ class Settings:
         self.direction=choice(1,('正向','反向'),7)
         self.distance_unit=choice(2,DISTANCE,7)
         self.speed_unit=choice(3,SPEED,8)
+        self.time_unit=choice(4,TIME,5)
         self.presets=ttk.Combobox(frame,values=('100 mm / 5 s','250 mm / 10 s','500 mm / 10 s','1000 mm / 20 s'),state='readonly',width=18)
         self.presets.set('填入示例（不启动）')
-        self.presets.grid(row=0,column=4,columnspan=2,sticky='e')
+        self.presets.grid(row=0,column=5,sticky='e')
         self.presets.bind('<<ComboboxSelected>>',self.load)
         self.choices.append(self.presets)
-        self.previous=(0,'mm','mm/s')
+        self.previous=(0,'mm','mm/s','秒')
         self.labels=[]
         for i,(name,value) in enumerate(zip(('距离','时间 s','速度','系数 pulse/mm','提前量 s','单侧加速 s'),('100','5','20',str(k),'0.05','0.2'))):
             lab=tk.Label(frame,text=name,bg='white',fg='#274158')
@@ -51,12 +52,12 @@ class Settings:
         self.refresh()
 
     def switch(self,*_):
-        old,du,su=self.previous
+        old,du,su,tu=self.previous
         new=self.pair.current()
         if old!=new:
             # Carry forward the displayed derived quantity, not an older hidden input.
             self.vars[(2,1,0)[old]].set(self.computed.get().replace('—',''))
-        for i,units,was,now in [(0,DISTANCE,du,self.distance_unit.get()),(2,SPEED,su,self.speed_unit.get())]:
+        for i,units,was,now in [(0,DISTANCE,du,self.distance_unit.get()),(2,SPEED,su,self.speed_unit.get()),(1,TIME,tu,self.time_unit.get())]:
             if was!=now:
                 try:
                     val=Decimal(self.vars[i].get())
@@ -64,7 +65,7 @@ class Settings:
                     self.vars[i].set(str(val*units[was]/units[now]))
                 except InvalidOperation:
                     self.vars[i].set('')
-        self.previous=(new,self.distance_unit.get(),self.speed_unit.get())
+        self.previous=(new,self.distance_unit.get(),self.speed_unit.get(),self.time_unit.get())
         self.refresh()
 
     def load(self,*_):
@@ -72,7 +73,8 @@ class Settings:
         self.pair.current(0)
         self.distance_unit.current(0)
         self.speed_unit.current(0)
-        self.previous=(0,'mm','mm/s')
+        self.time_unit.current(0)
+        self.previous=(0,'mm','mm/s','秒')
         self.vars[0].set(d.split()[0])
         self.vars[1].set(t.split()[0])
         self.vars[2].set(str(float(d.split()[0])/float(t.split()[0])))
@@ -80,7 +82,7 @@ class Settings:
 
     def motion(self):
         return solve(self.pair.get(),*[v.get() for v in self.vars[:3]],
-                     self.distance_unit.get(),self.speed_unit.get(),self.direction.current()==1)
+                     self.distance_unit.get(),self.speed_unit.get(),self.direction.current()==1,self.time_unit.get())
 
     def task(self):
         m=self.motion()
@@ -93,6 +95,7 @@ class Settings:
 
     def refresh(self,*_):
         self.labels[0].config(text="距离 "+self.distance_unit.get())
+        self.labels[1].config(text="时间 "+self.time_unit.get())
         self.labels[2].config(text=("平均速度 " if self.profile else "速度 ")+self.speed_unit.get())
         inactive=(2,1,0)[self.pair.current()]
         for i,e in enumerate(self.inputs):
@@ -109,7 +112,7 @@ class Settings:
         summary=''
         try:
             m=self.motion()
-            values=(abs(m.mm)/DISTANCE[self.distance_unit.get()],m.seconds,m.speed/SPEED[self.speed_unit.get()])
+            values=(abs(m.mm)/DISTANCE[self.distance_unit.get()],m.seconds/TIME[self.time_unit.get()],m.speed/SPEED[self.speed_unit.get()])
             self.computed.set(f'{values[inactive]:.8g}')
             summary=f'{m.mm:+.6g} mm   /   {m.seconds:.6g} s   /   {m.speed:.6g} mm/s'
             task=self.task()

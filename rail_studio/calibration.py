@@ -11,9 +11,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from rail_studio.calibrate import evaluate
-from rail_studio.limits import MIN_K, MAX_K
+from rail_studio.limits import MIN_K, MAX_K, NOMINAL
 
-NOMINAL = 157479 / 3000
 DEMO = "离线演练"
 MANUAL = "手动录入"
 WATCH = "现场只读"

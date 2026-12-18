@@ -7,7 +7,8 @@ from rail_studio.calibration import CONTROL, WATCH, DEMO
 from rail_studio.console_rail import ROOT, trial, single_writer
 from rail_studio.es3_sim import Simulator
 from rail_studio.limits import TRIAL_HZ
-from rail_studio.original_control import PERIOD, Session, connect, idle, interlocks
+from rail_studio.original_control import PERIOD, STABLE_SAMPLES, Session, connect, idle, interlocks, stable_count
+from rail_studio.plc_link import READ_LIMIT_MS, delay_reason
 
 
 @dataclass(frozen=True)
@@ -26,14 +27,16 @@ def count_segment(rows, sign, run, require_auto=False):
     if any(not idle(r) or r["D100"] != before for r in rows[:4]):
         raise ValueError("起点未稳定，请在静止时重新采集")
     end = rows[-1]["D100"]
-    if any(not idle(r) or r["D100"] != end for r in rows[-6:]):
+    if any(not idle(r) or r["D100"] != end for r in rows[-STABLE_SAMPLES:]):
         raise ValueError("终点未确认静止")
     origin = before
     last = before
     auto = moved = ended = stale = False
     for i, r in enumerate(rows):
-        if interlocks(r) or r["read_ms"] > 100:
-            raise ValueError("联锁、复位或读取超时，本段无效")
+        if interlocks(r):
+            raise ValueError("联锁或复位触发，本段无效："+"、".join(interlocks(r)))
+        if r["read_ms"] > READ_LIMIT_MS:
+            raise ValueError(delay_reason(r)+"，本段无效")
         if not i:
             continue
         dt = r["t_s"] - rows[i-1]["t_s"]
@@ -87,21 +90,23 @@ def observe(plc, sign, stop, notify):
             phase = "核对起点" if len(rows) < 4 else "起点已锁定，请用触摸屏运行一段"
         else:
             moved |= row["D100"] != rows[0]["D100"] or bool(row["M21"] and row["D202"] == 10)
-            if moved and idle(row) and row["D100"] == rows[-2]["D100"]:
-                stable += 1
-            else:
-                stable = 0
+            if moved:
+                stable = stable_count(row, rows[-2]["D100"], stable)
             phase = "正在采集，请用触摸屏停车" if moved else "起点已锁定，请用触摸屏运行一段"
         notify(dict(row, phase=phase))
-        if interlocks(row) or row["read_ms"] > 100:
-            raise ValueError("联锁、复位或通信延迟异常，已中止记录")
-        if stable >= 6:
+        if interlocks(row):
+            raise ValueError("联锁或复位触发，已中止记录："+"、".join(interlocks(row)))
+        if row["read_ms"] > READ_LIMIT_MS:
+            raise ValueError(delay_reason(row)+"，已中止记录")
+        if stable >= STABLE_SAMPLES:
             return count_segment(rows, sign, uuid4().hex)
         plc.sleep(max(0, PERIOD - (plc.clock()-tick)))
     raise RuntimeError("采集超过 5 分钟，请核对现场状态")
 
 
 def capture(source, task, sign, stop, notify, root=ROOT):
+    if source in (DEMO, CONTROL):
+        task.check_calibration()
     if source == WATCH:
         with single_writer(Path(root)):
             plc = connect()

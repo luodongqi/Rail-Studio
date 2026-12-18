@@ -2,7 +2,7 @@ import unittest,struct,tempfile,csv
 from pathlib import Path
 from unittest.mock import patch
 from rail_studio import remote
-from rail_studio.experiment import demo,Move,record,enrich,bits
+from rail_studio.experiment import demo,Move,record
 
 class Mock:
     def __init__(self,frames):

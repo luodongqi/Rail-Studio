@@ -1,4 +1,5 @@
 # Python and local development
+/AGENTS.md
 __pycache__/
 *.py[cod]
 .venv/
@@ -14,11 +15,16 @@ htmlcov/
 
 # Generated records and build outputs
 /runs/
-/rail_check_*.csv
+/*.csv
+*-标定与验收.csv
 *.zip
 /build/
 /dist/
 *.tmp
+
+# Local rail hardware photos and recordings. UI screenshots remain versioned.
+/docs/images/track/
+/docs/videos/track/
 
 # Track the PLC and HMI projects and keep other equipment files local.
 /vendor/PLC/*.bak

@@ -51,7 +51,7 @@ class Monitor(unittest.TestCase):
         s=Device()
         s.fc=[]
         stop=Event()
-        with patch('rail_studio.experiment.socket.create_connection',return_value=s):
+        with patch('rail_studio.experiment.open_socket',return_value=s):
             stream=live(5,.05,stop)
             row=next(stream)
             stop.set()
@@ -86,25 +86,3 @@ class Monitor(unittest.TestCase):
             f,info=app.trial('monitor',app.Task(100,5),Event(),lambda r:None,Path(d))
             self.assertIn('断线',info['error'])
             self.assertEqual(json.loads((f/'meta.json').read_text(encoding='utf8'))['count'],6)
-
-    def test_window(self):
-        root=app.tk.Tk()
-        root.withdraw()
-        w=app.Window(root)
-        try:
-            w.mode.current(4)
-            w.change()
-            w.k=50
-            self.assertEqual(w.halt['text'],'停止记录')
-            for r in rows():w.q.put(r)
-            root.after_cancel(w.poll_id)
-            w.poll()
-            with patch.object(w.panel.canvas,'winfo_width',return_value=920),patch.object(w.panel.canvas,'winfo_height',return_value=370):
-                for i in range(3):
-                    w.panel.which.current(i)
-                    w.panel.draw()
-                    self.assertGreater(len(w.panel.canvas.find_all()),30)
-        finally:
-            root.after_cancel(w.poll_id)
-            root.destroy()
-

@@ -4,13 +4,24 @@ from typing import Final
 from dataclasses import dataclass
 
 MAX_MM_S: Final = 3000
+MAX_CURVE_MM_S: Final = 200
+# The available uninterrupted travel excludes braking reserve and zone switches.
+MAX_SEGMENT_MM: Final = 3626
+# The installed PLC computes D2002 from D506 using 157479 Hz = 3000 mm/s.
+PLC_MAX_HZ: Final = 157479
+NOMINAL: Final = PLC_MAX_HZ / MAX_MM_S
+PLC_CURVE_HZ: Final = floor(MAX_CURVE_MM_S*NOMINAL)
+MIN_HZ: Final = 201
+# Low-speed calibration and persistent zone settings retain their original limits.
 TRIAL_MM_S: Final = 50
 TRIAL_HZ: Final = 2625
+TRIAL_DISTANCE_MM: Final = 1000
 MIN_K: Final = 45
 MAX_K: Final = 60
 PAIRS = ("距离 + 时间", "距离 + 速度", "速度 + 时间")
 DISTANCE = {"mm":1, "cm":10, "m":1000}
 SPEED = {"mm/s":1, "cm/s":10, "m/s":1000}
+TIME = {"秒":1, "分":60, "时":3600}
 
 
 def speed_check(value):
@@ -19,12 +30,23 @@ def speed_check(value):
     return value
 
 
-def hz_check(hz,k):
+def max_command_hz(k):
     if not isfinite(k) or not MIN_K<=k<=MAX_K:
         raise ValueError("标定系数须在 45–60 pulse/mm 内")
-    if not isfinite(hz) or abs(hz)>floor(MAX_MM_S*MIN_K):
-        raise ValueError("频率超过固定上限的保守脉冲边界")
-    speed_check(hz/k)
+    return min(PLC_MAX_HZ, floor(MAX_MM_S*k))
+
+
+def hz_check(hz,k):
+    limit=max_command_hz(k)
+    if not isfinite(hz) or abs(hz)>limit:
+        raise ValueError(f"频率超出本段上限 {limit} Hz，请核对系数与 PLC 速度换算")
+
+
+def segment_speed(mm,seconds):
+    # Do not introduce a one-ULP overspeed by inverting 3626 / 3000 twice.
+    if seconds == abs(mm)/MAX_MM_S:
+        return MAX_MM_S
+    return speed_check(abs(mm)/seconds)
 
 
 @dataclass(frozen=True)
@@ -34,8 +56,8 @@ class Motion:
     speed:float
 
 
-def solve(pair,distance,seconds,speed,distance_unit='mm',speed_unit='mm/s',reverse=False):
-    if pair not in PAIRS or distance_unit not in DISTANCE or speed_unit not in SPEED:
+def solve(pair,distance,seconds,speed,distance_unit='mm',speed_unit='mm/s',reverse=False,time_unit='秒'):
+    if pair not in PAIRS or distance_unit not in DISTANCE or speed_unit not in SPEED or time_unit not in TIME:
         raise ValueError("无效的输入方式或单位")
     def val(s):
         try:x=float(s)
@@ -43,9 +65,9 @@ def solve(pair,distance,seconds,speed,distance_unit='mm',speed_unit='mm/s',rever
         if not isfinite(x) or x<=0:raise ValueError("输入须为正数，方向请单独选择")
         return x
     if pair!=PAIRS[2]:d=val(distance)*DISTANCE[distance_unit]
-    if pair!=PAIRS[1]:t=val(seconds)
+    if pair!=PAIRS[1]:t=val(seconds)*TIME[time_unit]
     if pair!=PAIRS[0]:v=speed_check(val(speed)*SPEED[speed_unit])
-    if pair==PAIRS[0]:v=speed_check(d/t)
+    if pair==PAIRS[0]:v=segment_speed(d,t)
     elif pair==PAIRS[1]:t=d/v
     else:d=v*t
     if not all(isfinite(x) and x>0 for x in (d,t,v)):

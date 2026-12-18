@@ -40,7 +40,8 @@ add('03　自动指令与反馈候选 · mm/s',['auto_cmd','D1200'],['有效自�
 add('04　相邻采样位移 · mm',['delta_mm'],['Δ脉冲 ÷ 标定系数（脉冲数见光标）']);
 add('05　传感器电平 · 高 / 低',names.map((_,i)=>'X'+i),[],true);
 function draw(){let r=data[sel];let f=v=>v==null?'—':v.toFixed(2);document.getElementById('point').textContent=
- r.pc_time+'　'+r.t_s.toFixed(3)+' s　累计 '+f(r.path_mm)+' mm　本段 '+f(r.segment_mm)+' mm　位置 '+f(r.position_mm)+' mm　D100 '+r.D100+'　Δ '+(r.delta_pulse??'—')+' pulse　自动指令 '+f(r.auto_cmd)+'　D1200 '+f(r.D1200)+' mm/s　'+r.boundary;plots.forEach(p=>p())}
+ r.pc_time+'　'+r.t_s.toFixed(3)+' s　累计 '+f(r.path_mm)+' mm　本段 '+f(r.segment_mm)+' mm　位置 '+f(r.position_mm)+' mm　D100 '+r.D100+'　Δ '+(r.delta_pulse??'—')+' pulse　自动指令 '+f(r.auto_cmd)+'　D1200 '+f(r.D1200)+' mm/s　'+r.boundary+
+ (r.D506_late==null?'':'　'+r.phase+' · D506 两次回读 '+r.D506+' Hz ('+r.d506_time_s.toFixed(4)+' s) → '+r.D506_late+' Hz ('+r.d506_late_time_s.toFixed(4)+' s)');plots.forEach(p=>p())}
 let log=[];data.forEach((r,i)=>{if(i)names.forEach((n,j)=>{let k='X'+j;if(r[k]!=data[i-1][k])log.push('<tr><td>'+r.x_pc_time+'</td><td>'+r.x_time_s.toFixed(3)+'</td><td>'+k+' '+n+'</td><td>'+(r[k]?'上升':'下降')+'</td></tr>')})});
 main.insertAdjacentHTML('beforeend','<article><h2>输入变化记录 · '+log.length+' 次</h2><p>初始电平不计触发。时间为电脑读取时刻，短于轮询间隔的变化可能漏记。</p><table><tr><th>电脑时间</th><th>秒</th><th>输入</th><th>边沿</th></tr>'+log.join('')+'</table></article>');
 window.onresize=draw;draw()

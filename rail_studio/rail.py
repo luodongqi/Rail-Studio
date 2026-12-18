@@ -7,6 +7,7 @@ import csv
 from datetime import datetime
 from pathlib import Path
 from rail_studio.limits import speed_check
+from rail_studio.plc_link import ReadCycle
 
 
 def plan(distance, duration, ramp, vmax, amax, ppm=None):
@@ -58,10 +59,11 @@ fields = {0:("i","设备状态"),100:("i","轴指令位置 / pulse"),200:("i","�
           2000:("f","程序计算速率 / mm/s"),2002:("f","程序换算设定值")}
 
 
-def snapshot(sock, unit):
+def snapshot(sock, unit, cycle=None):
+    cycle = cycle or ReadCycle()
     values = {}
     for tid, (addr, n) in enumerate([(100,2),(506,2),(1000,4),(1200,2),(2000,4),(0,2),(200,4)],1):
-        buf = read_words(sock, tid, unit, addr, n)
+        buf = cycle.read(f"D{addr}", read_words, sock, tid, unit, addr, n)
         if addr == 100:
             stamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
             tick = time.monotonic()

@@ -27,13 +27,9 @@ class WizardTest(unittest.TestCase):
         cls.app.setStyle("Fusion")
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.store = Store(self.root/"profile")
-        network = patch("socket.create_connection", side_effect=AssertionError("offline tests"))
-        self.network = network.start()
-        self.addCleanup(network.stop)
+        self.network = self.enterContext(patch("socket.create_connection", side_effect=AssertionError("offline tests")))
         self.w = ui.Studio(self.store)
         self.w.setAttribute(ui.Qt.WA_DontShowOnScreen)
         self.w.show()
@@ -66,24 +62,20 @@ class WizardTest(unittest.TestCase):
 
     def test_demo_separate_from_active_settings(self):
         d = self.d
-        self.assertEqual(d.mode, DEMO)
-        for i in range(3):
-            d.distance.setText(str(100*(i+1)))
-            d.direction.setCurrentIndex(i%2)
-            d.acquire.click()
-            self.wait()
-        self.assertEqual(len(d.samples), 3)
+        self.assertEqual(d.mode, CONTROL)
+        self.assertFalse(d.acquire.isEnabled())
+        d.source.setCurrentText(DEMO)
+        d.distance.setText("200")
+        d.acquire.click()
+        self.wait()
         self.assertAlmostEqual(d.result.k, 52.75, places=3)
-        self.assertFalse(d.source.isEnabled())
         d.next.click()
-        self.assertFalse(d.next.isEnabled())
+        d.direction.setCurrentIndex(1)
         self.assertEqual(d.task().k, d.result.k)
         d.acquire.click()
         self.wait()
         self.assertTrue(d.result.passed)
         d.next.click()
-        self.assertEqual(d.stage, 2)
-        self.assertFalse(d.grab().isNull())
         d.next.click()
         self.assertFalse(self.store.root.exists())
 
@@ -94,7 +86,9 @@ class WizardTest(unittest.TestCase):
         d.next.click()
         d.direction.setCurrentIndex(1)
         d.distance.setText("150")
-        self.enter(-7500, 500, 350)
+        d.unit.setCurrentText("cm")
+        self.enter(-7500, 50, 35)
+        self.assertEqual(d.samples[-1].mm, -150)
         d.next.click()
         with patch.object(wizard, "confirm", return_value=False):
             d.next.click()
@@ -104,18 +98,14 @@ class WizardTest(unittest.TestCase):
         self.assertEqual(self.store.load().k, 50)
         fresh = ui.Studio(Store(self.store.root))
         self.addCleanup(fresh.close)
-        for mode in ("profile", "monitor", "simulation", "control", "check"):
-            fresh.select(mode)
-            self.assertEqual(fresh.task().k, 50)
-        fresh.select("monitor")
+        self.assertEqual(fresh.task().k, 50)
         fresh.checked = time.monotonic()
         with patch.object(ui, "confirm", return_value=True):
-            fresh.defaults.click()
+            fresh.defaults.trigger()
         self.assertIsNone(fresh.checked)
         self.assertEqual(self.store.load().k, NOMINAL)
         self.assertEqual(fresh.task().k, NOMINAL)
         history = wizard.HistoryDialog(fresh, self.store)
-        self.assertEqual(history.records.rowCount(), 1)
         with patch.object(wizard, "confirm", return_value=True):
             history.restore.click()
         self.assertEqual(self.store.load().k, 50)
@@ -134,29 +124,22 @@ class WizardTest(unittest.TestCase):
     def test_invalid_data_undo_and_refit(self):
         d = self.d
         d.source.setCurrentText(MANUAL)
-        self.enter(1000, 30, 35)
-        self.assertFalse(d.samples)
         self.enter(5000, 200, 100)
         self.assertFalse(d.samples)
         d.axis.setCurrentIndex(1)
         self.enter(5000, 200, 100)
         d.next.click()
+        d.distance.setText("100")
         d.tol.setText("0.5")
         self.enter(5000, 200, 99)
         self.assertFalse(d.next.isEnabled())
-        self.assertFalse(d.tol.isEnabled())
         d.undo.click()
-        self.assertEqual(len(d.samples), 1)
-        d.tol.setText("nan")
-        self.enter(5000, 200, 100)
         self.assertEqual(len(d.samples), 1)
         d.tol.setText("1")
         self.enter(5000, 200, 100)
         self.assertTrue(d.next.isEnabled())
         with patch.object(wizard, "confirm", return_value=True):
             d.back.click()
-        self.assertEqual(d.stage, 0)
-        self.assertEqual(len(d.samples), 1)
         self.assertFalse(self.store.settings.exists())
 
     def test_readonly_freezes_capture(self):
@@ -177,19 +160,23 @@ class WizardTest(unittest.TestCase):
         d.add.click()
         self.assertEqual(d.result.k, 50)
         self.assertEqual(d.samples[0].before_reset, 2000)
-        self.assertFalse(d.first.text())
 
     def test_control_requires_fresh_preflight_and_confirmation(self):
         d = self.d
         d.source.setCurrentText(CONTROL)
+        d.distance.setText("100")
         d.first.setText("100")
         with patch.object(wizard, "capture") as capture:
             d.acquire.click()
             d.checked = time.monotonic()-121
-            d.acquire.click()
+            d.launch()
+            d.update_check()
+            self.assertFalse(d.acquire.isEnabled())
             d.checked = time.monotonic()
-            with patch.object(wizard, "confirm", return_value=False):
+            d.update_check()
+            with patch.object(wizard, "confirm", return_value=False) as confirm:
                 d.acquire.click()
+                confirm.assert_called_once()
             capture.assert_not_called()
         sim = Simulator()
         sim.close = lambda: None

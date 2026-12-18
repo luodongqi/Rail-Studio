@@ -8,16 +8,20 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from dataclasses import asdict
-from queue import SimpleQueue
+from dataclasses import asdict, replace
+from queue import SimpleQueue, Queue, Full
 from threading import Thread,Event
 import tkinter as tk
 from tkinter import ttk,messagebox
 from rail_studio.experiment import record, demo, live, enrich
 from rail_studio.settings_panel import Settings
-from rail_studio.original_control import Session,Task,connect,PERIOD
+from rail_studio.original_control import Session,Task,connect,PERIOD,ZONE_ADDRS
 from rail_studio.es3_sim import Simulator
-from rail_studio.calibration import Store, NOMINAL
+from rail_studio.track_sim import TrackSim
+from rail_studio.curve_trace import CurveTrace
+from rail_studio.calibration import Store, NOMINAL, write_json
+from rail_studio.plc_link import LinkError, SlowRead
+from rail_studio.limits import MAX_SEGMENT_MM, MAX_MM_S
 
 ROOT=Path(__file__).resolve().parents[1]/'runs'
 MODES={'离线模拟':'simulation','现场只读预检':'check','现场单段运动':'control','离线梯形规划':'profile','现场实时监测':'monitor'}
@@ -30,7 +34,7 @@ def single_writer(root):
     with (root/'controller.lock').open('a+b') as lock:
         lock.seek(0)
         try:msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
-        except OSError as exc:raise RuntimeError("本机已有控制任务") from exc
+        except OSError as exc:raise RuntimeError("本机已有控制或读取任务，请先结束其他现场任务。") from exc
         try:yield
         finally:
             lock.seek(0)
@@ -41,15 +45,17 @@ def trial(mode,task,stop,notify,root=ROOT,pace=1):
     if mode=='monitor':
         folders=[]
         def stream():
-            for r in live(3600,PERIOD,stop):
-                r['phase']='只读监测'
-                yield r
+            with single_writer(root):
+                for r in live(3600,PERIOD,stop):
+                    r['phase']='只读监测'
+                    yield r
         try:
             folder=record(stream(),mode,task.k,PERIOD,'现场只读 · 最长 60 分钟 · 电脑接收时间',
                           root,on_sample=notify,on_folder=folders.append)
             return folder,dict(mode=mode,error='')
         except Exception as exc:
-            return folders[0] if folders else None,dict(mode=mode,error='监测中断：'+str(exc))
+            return folders[0] if folders else None,dict(mode=mode,error='监测中断：'+str(exc),
+                                                        link_error=exc.kind if isinstance(exc,LinkError) else '')
     if mode=='profile':
         info=f'离线梯形规划 · {task.distance:.3f} mm / {task.duration:g} s · 峰速 {task.peak:.3f} mm/s · 合成反馈延迟 40 ms'
         def samples():
@@ -60,37 +66,228 @@ def trial(mode,task,stop,notify,root=ROOT,pace=1):
                 yield row
         folder=record(samples(),'demo',task.k,PERIOD,info,root)
         return folder,dict(error='',mode=mode,summary=info)
-    if mode=='control':
+    if mode in ('control','check'):
         with single_writer(root):
+            if mode=='check':
+                return _check(task,stop,notify,root)
             return _trial(mode,task,stop,notify,root,pace)
     return _trial(mode,task,stop,notify,root,pace)
 
 
+def _check(task,stop,notify,root):
+    """Only a user-initiated read-only check may reconnect. Never replay a command."""
+    failures=[]
+    baseline=None
+    rows=[]
+    checked_at=None
+    error=link_error=''
+    for attempt in range(4):
+        if stop.is_set():
+            error="已取消预检"
+            break
+        device=None
+        rows=[]
+        retry=False
+        try:
+            device=connect()
+            session=Session(device,task,stop)
+            rows=session.rows
+            session.preflight()
+            checked_at=time.monotonic()
+            error=link_error=''
+        except Exception as exc:
+            error=str(exc) or type(exc).__name__
+            link_error=exc.kind if isinstance(exc,LinkError) else ''
+            retry=isinstance(exc,SlowRead) or link_error in ('连接超时','读取超时','读取中断')
+        finally:
+            if device is not None:device.s.close()
+        for row in rows:
+            state=tuple(row[k] for k in ('D100','M500','D502','D504','D510','D512'))
+            if baseline is None:baseline=state
+            if state!=baseline:
+                error='预检期间位置、方向或分区参数变化。'+error
+                retry=False
+                break
+        if not error or not retry or attempt==3:
+            break
+        failures.append(dict(error=error,rows=list(rows)))
+        if stop.wait(.4*(attempt+1)):
+            error="已取消预检"
+            break
+    for row in rows:notify(row.copy())
+    if error:notify({'issue':error})
+    info=f'只读预检 · 重试 {len(failures)} 次 · '+(error or '通过')
+    folder=record(iter(rows),'check',task.k,PERIOD,info,root)
+    detail=dict(mode='check',task=asdict(task),original={},commands=[],stop_confirmed=False,
+                error=error,link_error=link_error,result={},retries=failures)
+    (folder/'trial.json').write_text(json.dumps(detail,ensure_ascii=False,indent=2),encoding='utf8')
+    if not error and checked_at is not None:detail['checked_at']=checked_at
+    return folder,detail
+
+
+class RingLog:
+    """Stream long runs to disk without blocking the PLC thread on file I/O."""
+    def __init__(self,mode,task,stop,notify,root,info):
+        self.stop,self.notify=stop,notify
+        self.simulated=mode=='simulation'
+        self.samples=Queue(maxsize=4096)
+        self.ready=Event()
+        self.error=None
+        self.folder=None
+        self.summary=info
+        self.stop_s=None
+        self.observation=None
+        trace=CurveTrace(task) if task.map_zones and task.hz>task.curve_hz else None
+        def stream():
+            self.ready.set()
+            while True:
+                item=self.samples.get()
+                if item is None:
+                    if trace:
+                        self.observation=trace.result(self.stop_s)
+                        if self.observation:
+                            self.summary+=f' · 本机发送 M12 于 {self.stop_s:.4f} s · '+self.observation['summary']
+                    return
+                if trace:trace.observe(item)
+                yield item
+        def writer():
+            try:
+                self.folder=record(stream(),mode,task.k,PERIOD,info,root,plot_limit=6000,summary=lambda:self.summary)
+            except Exception as exc:
+                self.error=exc
+                self.stop.set()
+            finally:
+                self.ready.set()
+        self.worker=Thread(target=writer,daemon=False)
+        self.worker.start()
+        self.ready.wait()
+        if self.error:raise self.error
+
+    def push(self,row):
+        self.notify(row.copy())
+        # Simulation may advance hundreds of times faster than wall time.
+        # Only its producer can wait for the writer; PLC reads must never wait.
+        while not self.error:
+            try:
+                self.samples.put(row,timeout=.1 if self.simulated else 0)
+                return
+            except Full:
+                if not self.simulated:
+                    self.error=RuntimeError("采样写入积压，记录不完整")
+                    self.stop.set()
+
+    def finish(self,commands):
+        # A retry after an unacknowledged stop cannot establish the original timing.
+        for stamp,key,value,status in commands:
+            if key=='M12' and value==1:
+                if status=='已应答':self.stop_s=stamp
+                break
+        while self.worker.is_alive():
+            try:
+                self.samples.put(None,timeout=.1)
+                break
+            except Full:continue
+        self.worker.join()
+        return self.folder
+
+
+def speed_summary(result):
+    text=(f"D506 指令峰值 {result['command_mm_s']:+.2f} mm/s · "
+          f"D1200 绝对峰值 {result['peak_d1200_mm_s']:.2f} mm/s（计算值）")
+    if 'straight_setpoint_mm_s' in result:
+        name='直线' if 'curve_setpoint_mm_s' in result else '弯后'
+        text=f"{name}设定 {result['straight_setpoint_mm_s']:+.2f} mm/s · "+text
+        if name=='直线':
+            text+=f" · 弯道 {result['curve_setpoint_mm_s']:.2f} mm/s"
+        if not result['setpoint_seen']:
+            note=f"未采到{name}目标指令"
+            if not result['exit_seen']:
+                note+=f"，未采到出弯信号 {result['exit_input']}"
+            text=note+"\n"+text
+    return text
+
+
 def _trial(mode,task,stop,notify,root,pace):
-    if mode not in MODES.values():raise ValueError(mode)
-    device=Simulator(rate=pace).plc() if mode=='simulation' else connect()
+    if mode not in ('control','simulation'):raise ValueError(mode)
+    if mode=='simulation':
+        sim=Simulator(rate=pace)
+        if task.ring:
+            sim.ring=True
+            if task.uses_selector:sim.selector=TrackSim()
+            sim.map_zones=task.map_zones
+            low=min(task.hz,1050)
+            task=replace(task,zones=task.zones or (low,low,low,low))
+            sim.d.update(zip(ZONE_ADDRS,task.zones))
+        device=sim.plc()
+    else:
+        device=connect()
+    backup=None
     def save(old):
+        nonlocal backup
         name=datetime.now().strftime('before_%Y%m%d_%H%M%S_%f.json')
-        (root/name).write_text(json.dumps(dict(original=old,task=asdict(task))),encoding='utf8')
-    session=Session(device,task,stop,notify,save if mode=='control' else None)
+        payload=dict(original=old,task=asdict(task))
+        if task.map_zones:
+            payload['mapped_hz']=list(task.running_zones)
+        write_json(root/name,payload)
+        if json.loads((root/name).read_text(encoding="utf8"))!=json.loads(json.dumps(payload)):
+            raise RuntimeError("写前备份核对失败")
+        backup=name
     info=f'目标 {task.mm:g} mm / {task.seconds:g} s · {task.k:g} pulse/mm · 提前 {task.lead:g} s'
-    if mode=='check':info='预检仅查询，无写入'
-    error=''
+    if task.ring:
+        target=f'按距离 {abs(task.mm):g} mm' if task.stop_by=='distance' else f'按时间 {task.seconds:g} s'
+        if task.map_zones:
+            info=f'原厂双速 · {target}停车 · 直线 {task.hz} Hz · 弯道 {task.curve_hz} Hz · 原四区 {task.zones} Hz'
+        elif task.uses_selector:
+            info=f'S1/S4 双速 · {target}停车 · 直线 {task.hz} Hz · 弯道 {task.curve_hz} Hz'
+        else:
+            info=f"环形 · {target}停车 · 弯后设定 {task.sign*task.hz} Hz · 原分区 {task.zones} Hz · 本次分区 {task.running_zones if task.zones else '未确认'} Hz"
+    log=None
+    session=Session(device,task,stop,notify,save if mode=='control' else None)
+    error=link_error=''
     try:
-        if mode=='check':session.preflight()
-        else:session.run()
+        if task.ring:
+            log=RingLog(mode,task,stop,notify,root,info)
+            session.notify=log.push
+        session.run()
     except Exception as exc:
         error=str(exc) or type(exc).__name__
+        if isinstance(exc,LinkError):link_error=exc.kind
+        if task.map_zones:
+            if exc.__context__ is not None and not exc.__cause__:
+                error=f"{exc.__context__}。{error}"
+            if session.mapping_restored:
+                error+='。已回读确认四区与方向恢复。'
+            elif session.changed or session.mapping_uncertain:
+                error+=f'。未确认恢复，请保持停机，核对 D502、D504、D510、D512、M500 和 {backup}。'
+        elif mode=='control' and task.uses_selector and (session.changed or session.selector.armed):
+            error+='。请确认现场停机，核对双速任务和方向，不自动重发。'
+        elif mode=='control' and task.project_run and session.changed:
+            error+='。先确认停机，核对 '+('D504/M500' if task.ring else 'D502/M500')+' 是否已恢复，勿直接重启。'
         notify({'issue':error})
     finally:
-        if mode!='simulation':device.s.close()
-    if error:info+=' · 中断 '+error
-    if session.result:
-        info+=f" · 末次估算 {session.result['position_mm']:.2f} mm · 脉冲窗口 {session.result['pulse_window_s']:.3f} s"
-    folder=record(iter(session.rows),mode,task.k,PERIOD,info,root)
+        try:
+            if mode!='simulation':device.s.close()
+            if log and log.error:error+=f' 记录不完整 · {log.error}'
+            if error:info+=' · 中断 '+error
+            if session.result:
+                info+=f" · 末次估算 {session.result['position_mm']:.2f} mm · 脉冲窗口 {session.result['pulse_window_s']:.3f} s"
+                info+=" · "+speed_summary(session.result)
+        finally:
+            if log:
+                log.summary=info
+                folder=log.finish(session.log)
+                if not folder:error+=f' 记录保存失败 · {log.error}'
+    if not log:folder=record(iter(session.rows),mode,task.k,PERIOD,info,root)
     detail=dict(mode=mode,task=asdict(task),original=session.old,commands=session.log,
-                stop_confirmed=session.stopped,error=error,result=session.result)
-    (folder/'trial.json').write_text(json.dumps(detail,ensure_ascii=False,indent=2),encoding='utf8')
+                stop_confirmed=session.stopped,error=error,link_error=link_error,result=session.result)
+    if task.ring:
+        detail['d504_restored']=session.d504_restored
+    if task.map_zones:
+        detail.update(backup=backup, mapping_verified=session.mapping_verified,
+                      mapping_restored=session.mapping_restored,mapped_hz=task.running_zones if task.zones else None)
+        if log and log.observation:
+            detail['curve_trace']=log.observation
+    if folder:(folder/'trial.json').write_text(json.dumps(detail,ensure_ascii=False,indent=2),encoding='utf8')
     return folder,detail
 
 
@@ -136,7 +333,7 @@ class Window:
         controls=self.controls=tk.Frame(root,bg='white',padx=14,pady=6)
         controls.pack(fill='x',padx=16,pady=(0,6))
         controls.columnconfigure(0,weight=1)
-        tk.Label(controls,text='软件上限 3 m/s  ·  现场调试 ≤ 50 mm/s  ·  不具备独立安全限速',bg='white',fg='#98401b').grid(row=0,column=0,sticky='w')
+        tk.Label(controls,text=f'单段 ≤ {MAX_SEGMENT_MM:,} mm  ·  速度 ≤ {MAX_MM_S/1000:g} m/s  ·  需设备侧独立限速与停车',bg='white',fg='#98401b').grid(row=0,column=0,sticky='w')
         self.cal_status=tk.Label(controls,text=self.active.label,bg='white',fg='#285372')
         self.cal_status.grid(row=1,column=0,sticky='w')
         self.form.vars[3].trace_add('write',self.show_scale)
@@ -221,6 +418,7 @@ class Window:
                 return
             text=(f'192.168.1.5  /  站号 1\n目标 {task.mm:+g} mm，{task.seconds:g} 秒，{task.hz} pulse/s，{task.hz/task.k:.3f} mm/s。\n'
                   f'系数 {task.k:.6f} pulse/mm。会临时写入 D502、M500 并触发 M11/M12。\n'
+                  f'{task.confirmation()}'
                   '确认已核实设备身份、速度和行程范围，现场有人可独立停车，触摸屏无人同时操作。\n'
                   '断线可能持续运动。确认执行本次实机任务？')
             if not messagebox.askyesno('实机运动确认',text,default='no'):return
@@ -283,7 +481,7 @@ class Window:
                 elif info['mode']=='profile':
                     text=info['summary']
                 elif info['mode']=='check':
-                    self.checked=time.monotonic()
+                    self.checked=info['checked_at']
                     text='只读预检通过。未测试写入或停车能力。'
                 else:
                     v=info['result']
