@@ -16,7 +16,9 @@ class StudioTest(unittest.TestCase):
         cls.app.setStyle('Fusion')
 
     def setUp(self):
-        self.w=ui.Studio()
+        profile=tempfile.TemporaryDirectory()
+        self.addCleanup(profile.cleanup)
+        self.w=ui.Studio(ui.Store(profile.name))
         self.w.setAttribute(ui.Qt.WA_DontShowOnScreen)
         self.w.show()
         self.app.processEvents()

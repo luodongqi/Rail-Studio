@@ -4,11 +4,12 @@ from tkinter import ttk
 from limits import PAIRS,DISTANCE,SPEED,solve
 from original_control import Task
 from experiment import Move
+from calibration import NOMINAL
 from decimal import Decimal, InvalidOperation
 
 
 class Settings:
-    def __init__(self,root):
+    def __init__(self,root,k=NOMINAL):
         frame=self.frame=tk.Frame(root,bg='white',padx=14,pady=7)
         frame.pack(fill='x',padx=16,pady=(8,0))
         self.choices=[]
@@ -34,7 +35,7 @@ class Settings:
         self.choices.append(self.presets)
         self.previous=(0,'mm','mm/s')
         self.labels=[]
-        for i,(name,value) in enumerate(zip(('距离','时间 s','速度','系数 pulse/mm','提前量 s','单侧加速 s'),('100','5','20','52.493','0.05','0.2'))):
+        for i,(name,value) in enumerate(zip(('距离','时间 s','速度','系数 pulse/mm','提前量 s','单侧加速 s'),('100','5','20',str(k),'0.05','0.2'))):
             lab=tk.Label(frame,text=name,bg='white',fg='#274158')
             lab.grid(row=1,column=i,sticky='w')
             self.labels.append(lab)

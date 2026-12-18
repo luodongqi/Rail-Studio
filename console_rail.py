@@ -17,6 +17,7 @@ from experiment import record, demo, live, enrich
 from settings_panel import Settings
 from original_control import Session,Task,connect,PERIOD
 from es3_sim import Simulator
+from calibration import Store, NOMINAL
 
 ROOT=Path(__file__).resolve().parent/'runs'
 MODES={'离线模拟':'simulation','现场只读预检':'check','现场单段运动':'control','离线梯形规划':'profile','现场实时监测':'monitor'}
@@ -108,7 +109,7 @@ def export_files(folder,dest):
 
 
 class Window:
-    def __init__(self,root):
+    def __init__(self,root,store=None):
         self.root=root
         root.title('环形导轨实验台  /  实时监测版')
         root.geometry('1040x780')
@@ -129,11 +130,19 @@ class Window:
         self.mode.bind('<<ComboboxSelected>>',self.change)
         self.note=tk.Label(root,bg='#fff0db',fg='#873e12',pady=7)
         self.note.pack(fill='x')
-        self.form=Settings(root)
+        self.store=store or Store()
+        self.active=self.store.load()
+        self.form=Settings(root,self.active.k)
         controls=self.controls=tk.Frame(root,bg='white',padx=14,pady=6)
         controls.pack(fill='x',padx=16,pady=(0,6))
         controls.columnconfigure(0,weight=1)
         tk.Label(controls,text='软件上限 3 m/s  ·  现场调试 ≤ 50 mm/s  ·  不具备独立安全限速',bg='white',fg='#98401b').grid(row=0,column=0,sticky='w')
+        self.cal_status=tk.Label(controls,text=self.active.label,bg='white',fg='#285372')
+        self.cal_status.grid(row=1,column=0,sticky='w')
+        self.form.vars[3].trace_add('write',self.show_scale)
+        self.show_scale()
+        self.reset_k=ttk.Button(controls,text='恢复默认系数',command=self.reset_calibration)
+        self.reset_k.grid(row=0,column=1,rowspan=2)
         self.go=ttk.Button(controls,command=self.start)
         self.go.grid(row=0,column=4,rowspan=2,padx=6,ipady=6)
         self.halt=tk.Button(controls,text='请求停止',command=self.cancel,bg='#ae3028',fg='white',relief='flat',padx=15,pady=8,state='disabled')
@@ -168,7 +177,7 @@ class Window:
         self.form.refresh()
         self.note.config(text=['离线模拟 · 不连接设备 · 使用现场调试范围','只读预检 · 192.168.1.5 站号 1 · 不写任何寄存器','实机运动 · 必须有人值守 · 断线可能持续运行 · 软件停止不能代替现场急停','离线梯形规划 · 速度输入为平均值，另检查峰速 · 不连接 PLC','只读监测 · 192.168.1.5 · 停止记录不会停止电机'][i])
         self.go.config(text=['运行模拟','检查现场','确认运动…','生成曲线','开始监测'][i])
-        self.msg.config(text='灰色数值自动计算，切换单位保留物理量。系数和提前量待标定。')
+        self.msg.config(text='灰色数值自动计算。手填系数仅本次有效，校准向导和历史记录请使用 Qt 版。')
         if i==4:self.msg.config(text='适用于触摸屏操作时观察。位置和路程为脉冲估算。')
         self.reset_view()
 
@@ -178,6 +187,22 @@ class Window:
         self.export.config(state='disabled')
         self.open.config(state='disabled')
 
+    def show_scale(self,*_):
+        try:temporary=float(self.form.vars[3].get())!=self.active.k
+        except ValueError:temporary=True
+        text=self.active.warning or ('手动输入 · 仅本次有效' if temporary else self.active.label)
+        self.cal_status.config(text=text,fg='#ae3028' if self.active.warning else '#285372')
+
+    def reset_calibration(self):
+        if self.running or not messagebox.askyesno('恢复默认系数',
+                f'恢复为 {NOMINAL} pulse/mm 并用于下次启动？校准历史会保留。',default='no'):return
+        try:self.active=self.store.activate()
+        except OSError as exc:
+            messagebox.showerror('保存失败',str(exc));return
+        self.checked=None
+        self.form.vars[3].set(str(self.active.k))
+        self.reset_view()
+
     def start(self):
         if self.running:return
         mode=MODES[self.mode.get()]
@@ -185,18 +210,22 @@ class Window:
             if mode=='monitor':
                 task=Task(100,5,float(self.form.vars[3].get()))
             else:
-                task=self.form.task() if mode!='check' else Task(100,2)
+                task=self.form.task() if mode!='check' else Task(100,5,self.active.k)
         except (ValueError,OverflowError) as exc:
             messagebox.showerror('参数无效',str(exc));return
         if mode=='control':
+            if self.active.warning:
+                messagebox.showwarning('请确认校准配置',self.active.warning);return
             if self.checked is None or time.monotonic()-self.checked>120:
                 messagebox.showwarning('需要预检','请先完成现场只读预检，在两分钟内发起单次运动。')
                 return
             text=(f'192.168.1.5  /  站号 1\n目标 {task.mm:+g} mm，{task.seconds:g} 秒，{task.hz} pulse/s，{task.hz/task.k:.3f} mm/s。\n'
-                  '会临时写入 D502、M500 并触发 M11/M12。\n'
+                  f'系数 {task.k:.6f} pulse/mm。会临时写入 D502、M500 并触发 M11/M12。\n'
                   '确认已核实设备身份、速度和行程范围，现场有人可独立停车，触摸屏无人同时操作。\n'
                   '断线可能持续运动。确认执行本次实机任务？')
             if not messagebox.askyesno('实机运动确认',text,default='no'):return
+            if time.monotonic()-self.checked>120:
+                messagebox.showwarning('需要预检','预检已过期，请重新检查。');return
         self.checked=None
         self.msg.config(fg='#124659')
         self.running=True
@@ -204,6 +233,7 @@ class Window:
         self.k=task.k
         self.stop.clear()
         self.mode.config(state='disabled')
+        self.reset_k.config(state='disabled')
         self.monitor_k.config(state='disabled')
         self.form.locked=True
         self.form.refresh()
@@ -232,6 +262,7 @@ class Window:
                 folder,info=item
                 self.running=False
                 self.mode.config(state='readonly')
+                self.reset_k.config(state='normal')
                 self.monitor_k.config(state='normal')
                 self.form.locked=False
                 self.form.refresh()

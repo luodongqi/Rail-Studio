@@ -16,6 +16,8 @@ from console_rail import trial,export_files,MODES
 from original_control import Task,PERIOD
 from experiment import Move,demo,enrich,SENSORS
 from limits import PAIRS,DISTANCE,SPEED,solve
+from calibration import Store, NOMINAL, check_k
+from calibration_ui import CalibrationDialog, HistoryDialog, confirm
 
 NAVY='#14253c'
 BLUE='#2764e7'
@@ -183,8 +185,10 @@ class Chart(QWidget):
             p.setPen(Qt.white);p.drawText(rect,Qt.AlignCenter,text)
 
 class Studio(QWidget):
-    def __init__(self):
+    def __init__(self,store=None):
         super().__init__()
+        self.store=store or Store()
+        self.active=self.store.load()
         self.setWindowTitle('环形导轨实验台  /  Rail Studio')
         self.setWindowIcon(icon('logo',BLUE,32));self.setObjectName('window')
         self.setStyleSheet(STYLE)
@@ -242,7 +246,7 @@ class Studio(QWidget):
         self.dirgroup.button(0).setChecked(True)
         group('运动方向',direction)
         self.lines=[];self.units=[]
-        for i,(name,val,unit) in enumerate([('运动距离','500',DISTANCE),('运动时间','10',['s']),('运动速度','50',SPEED),('脉冲系数','52.493',['pulse/mm']),('提前停车','0.05',['s']),('单侧加减速时间','2',['s'])]):
+        for i,(name,val,unit) in enumerate([('运动距离','500',DISTANCE),('运动时间','10',['s']),('运动速度','50',SPEED),('脉冲系数',str(self.active.k),['pulse/mm']),('提前停车','0.05',['s']),('单侧加减速时间','2',['s'])]):
             row=QWidget();line=box(row)
             edit=QLineEdit(val);edit.setMinimumWidth(65);edit.textEdited.connect(self.refresh)
             self.inputs.append(edit);line.addWidget(edit,1)
@@ -253,6 +257,17 @@ class Studio(QWidget):
                 opt=label(unit[0],'muted');opt.setFixedWidth(84);opt.setAlignment(Qt.AlignCenter)
             line.addWidget(opt)
             self.lines.append(group(name,row,i!=3))
+            if i==3:
+                cal=self.lines[3][0].layout()
+                self.cal_status=label('','muted')
+                self.cal_status.setWordWrap(True)
+                cal.addWidget(self.cal_status)
+                buttons=box(gap=5)
+                self.calibrate=button('校准',self.open_calibration,'small','tune')
+                self.history=button('校准历史',self.open_history,'small')
+                self.defaults=button('恢复默认',self.restore_default,'small')
+                for w in (self.calibrate,self.history,self.defaults):buttons.addWidget(w,1)
+                cal.addLayout(buttons)
         self.summary=label('','info');self.summary.setWordWrap(True);f.addWidget(self.summary)
         self.limit=label('软件上限 3 m/s    ·    实机调试 ≤ 50 mm/s','muted')
         self.limit.setWordWrap(True);f.addWidget(self.limit);f.addStretch()
@@ -302,6 +317,40 @@ class Studio(QWidget):
         self.timer=QTimer(self);self.timer.timeout.connect(self.poll);self.timer.start(45)
         self.select('profile')
 
+    def reload_calibration(self):
+        self.checked=None
+        self.active=self.store.load()
+        self.inputs[3].setText(str(self.active.k))
+        self.refresh()
+        self.message.setText(f'当前系数 {self.active.k:.6f} pulse/mm  ·  {self.active.label}')
+
+    def open_calibration(self):
+        if self.running:return
+        try:k=check_k(float(self.inputs[3].text()))
+        except (ValueError,OverflowError):
+            QMessageBox.warning(self,'系数无效','请先填写 45–60 pulse/mm 内的系数，或恢复默认。');return
+        self.checked=None
+        dialog=CalibrationDialog(self,self.store,k)
+        if dialog.exec():self.reload_calibration()
+        dialog.deleteLater()
+
+    def open_history(self):
+        if self.running:return
+        try:dialog=HistoryDialog(self,self.store)
+        except OSError as exc:
+            QMessageBox.warning(self,'无法读取历史',str(exc));return
+        if dialog.exec():self.reload_calibration()
+        dialog.deleteLater()
+
+    def restore_default(self):
+        if self.running:return
+        if not confirm(self,'恢复默认系数',
+            f'当前输入 {self.inputs[3].text()} pulse/mm。恢复为 {NOMINAL} pulse/mm 并用于下次启动？\n校准历史将保留。'):return
+        try:self.store.activate()
+        except OSError as exc:
+            QMessageBox.warning(self,'保存失败',str(exc));return
+        self.reload_calibration()
+
     def select(self,mode):
         if self.running:return
         self.mode=mode;self.nav[mode].setChecked(True)
@@ -345,7 +394,7 @@ class Studio(QWidget):
 
     def task(self):
         v=[w.text() for w in self.inputs]
-        if self.mode=='check':return Task(100,2)
+        if self.mode=='check':return Task(100,5,self.active.k)
         k=float(v[3])
         if self.mode=='monitor':return Task(100,5,k)
         m=solve(self.pair.currentText(),*v[:3],*self.old_units,self.dirgroup.checkedId()==1)
@@ -359,6 +408,10 @@ class Studio(QWidget):
 
     def refresh(self,*_):
         if self.running:return
+        try:temporary=float(self.inputs[3].text())!=self.active.k
+        except ValueError:temporary=True
+        self.cal_status.setText(self.active.warning or ('手动输入 · 仅本次有效' if temporary else self.active.label))
+        self.cal_status.setStyleSheet('color:#ba2939' if self.active.warning else '')
         idx=(2,1,0)[self.pair.currentIndex()]
         for i,n in enumerate(['运动距离','运动时间','平均速度' if self.profile else '运动速度']):
             self.lines[i][1].setText(n+('    ·    自动计算' if idx==i else ''))
@@ -423,10 +476,12 @@ class Studio(QWidget):
         except (ValueError,OverflowError) as exc:
             QMessageBox.warning(self,'参数无效',str(exc));return
         if mode=='control':
+            if self.active.warning:
+                QMessageBox.warning(self,'请确认校准配置',self.active.warning);return
             if self.checked is None or time.monotonic()-self.checked>120:
                 QMessageBox.warning(self,'尚未预检','请先在现场只读预检中通过检查，再于两分钟内启动一次。');return
             prompt=(f'192.168.1.5  /  站号 1\n位移 {a.mm:+g} mm，时长 {a.seconds:g} s，频率 {a.hz} Hz。\n'
-                '会临时写 D502、M500 并触发 M11、M12。\n请核实设备、方向、行程及速度。确认无人同时操作、有人可独立停车。'
+                f'系数 {a.k:.6f} pulse/mm。会临时写 D502、M500 并触发 M11、M12。\n请核实设备、方向、行程及速度。确认无人同时操作、有人可独立停车。'
                 '\n断线可能持续运动。确定下发本次实机命令？')
             if QMessageBox.warning(self,'实机运动确认',prompt,QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
             if time.monotonic()-self.checked>120:

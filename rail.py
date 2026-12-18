@@ -74,6 +74,7 @@ def snapshot(sock, unit):
 
 
 def main():
+    from calibration import Store
     import tkinter as tk
     from tkinter import ttk
     from concurrent.futures import ThreadPoolExecutor
@@ -88,14 +89,15 @@ def main():
         obj.grid(row=r,column=c,columnspan=span,sticky="w",padx=6,pady=4)
         return obj
     inputs=[]
+    active=Store().load()
     for i,(name,value) in enumerate([("距离 mm（可负）",""),("总时间 s",""),("单侧加速时间 s",""),("允许峰速 mm/s",""),("允许加速度 mm/s²",""),("标定 pulse/mm（选填）",""),("PLC IP","192.168.1.5"),("站号","1")]):
         r,c = (i//2 if i<6 else 6),i%2*2
         label(name,r,c)
         entry=ttk.Entry(box,width=18)
         entry.grid(row=r,column=c+1)
-        entry.insert(0,value)
+        entry.insert(0,str(active.k) if i==5 and active.key else value)
         inputs.append(entry)
-    result=label("仅计算，假设起止静止、对称加减速，不含通信和稳定时间。",4,0,4)
+    result=label(active.warning or "仅计算，假设起止静止、对称加减速，不含通信和稳定时间。",4,0,4)
     def compute():
         try:
             d,v,a,p=plan(*(float(x.get()) for x in inputs[:5]),float(inputs[5].get()) if inputs[5].get() else None)

@@ -10,9 +10,9 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from rail import plan, snapshot, receive
+from calibration import NOMINAL, Store
 
 SENSORS = ["原点", "伺服报警", "急停", "A 变速", "B 变速", "正向减速", "正向加速"]
-NOMINAL = 157479 / 3000
 
 
 def bits(sock, fc, base, count, tid):
@@ -205,11 +205,14 @@ if __name__=="__main__":
         parser.add_argument("--"+name,type=float,default=value)
     parser.add_argument("--open",action="store_true")
     a=parser.parse_args()
-    k=NOMINAL if a.ppm is None else a.ppm
+    active=Store().load()
+    k=active.k if a.ppm is None else a.ppm
+    if a.ppm is None and active.warning:
+        print(active.warning)
     if not 0<a.seconds<=3600 or not 1<=a.hz<=20 or not 0<k<1e9:
         parser.error("时长 (0,3600] s，频率 1~20 Hz，标定系数须有效")
     period=1/a.hz
-    info=f'{k:.6f} pulse/mm'+("（未标定）" if a.ppm is None else "（用户输入）")
+    info=f'{k:.6f} pulse/mm（{active.label if a.ppm is None else "命令行指定"}）'
     if a.mode=="demo":
         move=Move(a.distance,a.seconds,a.ramp,a.vmax,a.amax,k)
         info+=f" · 目标 {a.distance:g} mm / {a.seconds:g} s · 单侧加减速 {a.ramp:g} s"
