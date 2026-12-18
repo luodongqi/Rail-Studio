@@ -12,9 +12,9 @@ if not errorlevel 1 goto studio
 endlocal
 goto classic
 :studio
-python rail_ui.py
+python -m rail_studio.rail_ui
 if errorlevel 1 pause
 exit /b
 :classic
-python console_rail.py
+python -m rail_studio.console_rail
 if errorlevel 1 pause

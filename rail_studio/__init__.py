@@ -1,0 +1,1 @@
+"""Rail Studio desktop application."""

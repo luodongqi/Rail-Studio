@@ -1,4 +1,4 @@
 @echo off
 cd /d "%~dp0"
-python console_rail.py
+python -m rail_studio.console_rail
 if errorlevel 1 pause
