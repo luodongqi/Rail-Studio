@@ -1,0 +1,37 @@
+# Python and local development
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.vscode/
+.idea/
+.env
+.env.*
+
+# Generated records and build outputs
+/runs/
+/rail_check_*.csv
+*.zip
+/build/
+/dist/
+*.tmp
+
+# Track the PLC and HMI projects and keep other equipment files local.
+/鹏城/*
+!/鹏城/README.md
+!/鹏城/PLC程序/
+!/鹏城/触摸屏（台达）_V1.0.emtp
+/鹏城/PLC程序/*.bak
+/鹏城/PLC程序/*.~bak
+/工程分析/
+/backup/
+/90f5811fb9f8b55d8a24ac30ec9c1152.png
+
+# Operating system files
+Thumbs.db
+Desktop.ini
+.DS_Store

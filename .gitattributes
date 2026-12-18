@@ -1,0 +1,4 @@
+# Preserve the vendor project files byte for byte, including their encoding and line endings.
+/鹏城/PLC程序/Untitled0.* -text
+/鹏城/PLC程序/PLC源码导读.txt text eol=lf
+/鹏城/触摸屏（台达）_V1.0.emtp binary

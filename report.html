@@ -1,0 +1,47 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>环轨测量 · @TITLE@</title>
+<style>
+body{margin:0 auto;padding:24px;max-width:1160px;background:#f1f5f8;color:#173044;font:15px/1.65 "Microsoft Yahei",sans-serif}
+header{background:#12344a;color:white;border-radius:16px;padding:22px 28px}h1{font-size:25px;margin:0}small{color:#95e4d6;font-size:15px}
+article{background:white;border:1px solid #dae4eb;border-radius:13px;margin:16px 0;padding:16px 20px}h2{margin:0;font-size:17px}
+canvas{display:block;width:100%;height:225px}b{display:inline-block;margin-right:18px;font-size:14px}#point{position:sticky;top:0;background:#e1f1f5;padding:10px;z-index:2;font-variant-numeric:tabular-nums}
+p{margin:8px 0}table{width:100%;text-align:left}td,th{border-bottom:1px solid #eee;padding:5px}
+</style>
+<header><small>@TITLE@</small><h1>环形导轨运动记录</h1>@INFO@</header>
+<p>位置和位移按 PLC 脉冲折算，非独立实测。D1200 为程序计算值，反馈来源待验证。空白指令表示该点未确认自动运行。分段处不连线。时间以电脑读数为准。</p>
+<div id="point"></div><main></main>
+<script>
+const data=@ROWS@,main=document.querySelector('main'),colors=['#067d86','#cf561f','#6755be','#ad3445','#356bb6','#597631','#986033'];
+const names=['原点','伺服报警','急停','A 变速','B 变速','正向减速','正向加速'];
+let sel=0,plots=[];
+function add(title,keys,labels,sensors=false){
+ let a=document.createElement('article');a.innerHTML='<h2>'+title+'</h2>'+labels.map((l,i)=>'<b style="color:'+colors[i]+'">● '+l+'</b>').join('')+'<canvas></canvas>';
+ main.append(a);let c=a.querySelector('canvas');
+ c.onpointermove=e=>{let t=(e.clientX-c.getBoundingClientRect().left-80)/(c.clientWidth-100)*data.at(-1).x_time_s;
+ let lo=0,hi=data.length-1;while(lo<hi){let mid=(lo+hi)>>1;if(data[mid].t_s<t)lo=mid+1;else hi=mid}sel=lo;draw()};
+ plots.push(()=>{let W=c.clientWidth,H=225,ratio=window.devicePixelRatio||1;c.width=W*ratio;c.height=H*ratio;
+ let g=c.getContext('2d');g.scale(ratio,ratio);g.font='12px sans-serif';let mn=0,mx=0;
+ for(let r of data)for(let k of keys)if(r[k]!=null){mn=Math.min(mn,r[k]);mx=Math.max(mx,r[k])}
+ if(mx==mn){mx++;mn--}let pad=(mx-mn)*.06;mx+=pad;mn-=pad;
+ let X=t=>80+(W-100)*t/(data.at(-1).x_time_s||1),Y=v=>185-165*(v-mn)/(mx-mn);
+ g.fillStyle='#527084';g.strokeStyle='#e2ebef';g.textAlign='right';
+ for(let j=0;j<=(sensors?6:4);j++){let y=sensors?28+j*25:20+j*41.25;
+ g.fillText(sensors?'X'+j+' '+names[j]:Number((mx-j*(mx-mn)/4).toPrecision(5)),75,y+4);
+ g.beginPath();g.moveTo(80,y);g.lineTo(W-20,y);g.stroke()}
+ for(let i=0;i<=4;i++){let t=data.at(-1).x_time_s*i/4;g.fillText(t.toFixed(2)+'s',X(t)+12,210)}
+ keys.forEach((k,j)=>{g.strokeStyle=colors[j];g.lineWidth=2;g.beginPath();let last=null;
+ for(let r of data){if(r[k]==null){last=null;continue}let x=X(sensors?r.x_time_s:r.t_s),y=sensors?35+j*25-14*r[k]:Y(r[k]);
+ if(!last||last.segment!=r.segment)g.moveTo(x,y);else{if(sensors)g.lineTo(x,35+j*25-14*last[k]);g.lineTo(x,y)}last=r}g.stroke()});
+ let x=X(data[sel].t_s);g.strokeStyle='#8194a4';g.lineWidth=1;g.beginPath();g.moveTo(x,10);g.lineTo(x,190);g.stroke()
+ })}
+add('01　运动距离与轴位置 · mm',['path_mm','position_mm','segment_mm'],['累计路程','轴位置','本段位移']);
+add('02　速度 · mm/s',['pulse_speed','D1200'],['脉冲差分速度','D1200 反馈候选']);
+add('03　自动指令与反馈候选 · mm/s',['auto_cmd','D1200'],['有效自动指令','D1200 反馈候选']);
+add('04　相邻采样位移 · mm',['delta_mm'],['Δ脉冲 ÷ 标定系数（脉冲数见光标）']);
+add('05　传感器电平 · 高 / 低',names.map((_,i)=>'X'+i),[],true);
+function draw(){let r=data[sel];let f=v=>v==null?'—':v.toFixed(2);document.getElementById('point').textContent=
+ r.pc_time+'　'+r.t_s.toFixed(3)+' s　累计 '+f(r.path_mm)+' mm　本段 '+f(r.segment_mm)+' mm　位置 '+f(r.position_mm)+' mm　D100 '+r.D100+'　Δ '+(r.delta_pulse??'—')+' pulse　自动指令 '+f(r.auto_cmd)+'　D1200 '+f(r.D1200)+' mm/s　'+r.boundary;plots.forEach(p=>p())}
+let log=[];data.forEach((r,i)=>{if(i)names.forEach((n,j)=>{let k='X'+j;if(r[k]!=data[i-1][k])log.push('<tr><td>'+r.x_pc_time+'</td><td>'+r.x_time_s.toFixed(3)+'</td><td>'+k+' '+n+'</td><td>'+(r[k]?'上升':'下降')+'</td></tr>')})});
+main.insertAdjacentHTML('beforeend','<article><h2>输入变化记录 · '+log.length+' 次</h2><p>初始电平不计触发。时间为电脑读取时刻，短于轮询间隔的变化可能漏记。</p><table><tr><th>电脑时间</th><th>秒</th><th>输入</th><th>边沿</th></tr>'+log.join('')+'</table></article>');
+window.onresize=draw;draw()
+</script></html>
