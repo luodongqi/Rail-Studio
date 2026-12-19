@@ -280,7 +280,7 @@ class WallRail:
 
 
 class TravelPlan(QWidget):
-    """Motion preview. A manual wall-side mark belongs only to this widget."""
+    """Motion preview with a manual wall-side position estimate."""
     def __init__(self):
         super().__init__()
         self.task=None
@@ -293,7 +293,7 @@ class TravelPlan(QWidget):
         self.marker_bar.setToolTip('按目视位置标记，不读取设备位置，也不改变速度或预检结果。')
         row = box(self.marker_bar, gap=12)
         row.addStretch()
-        self.marker_caption = label('靠墙平台（手动估计）', 'muted')
+        self.marker_caption = label('手动估计 · 不改变起步速度', 'muted')
         row.addWidget(self.marker_caption)
         self.marker_section = label()
         self.marker_section.setStyleSheet('background:#ffebd2;color:#904300;font-weight:bold;'
@@ -1071,7 +1071,7 @@ class Studio(QWidget):
                         entry,exit=('S1','S4') if a.sign>0 else ('S4','S1')
                         self.plan_detail.setText(f'{goal}    ·    直线 {a.hz:,} Hz    ·    弯道 {a.curve_hz:,} Hz')
                         if a.map_zones:
-                            text=f'弯道速度起步。{exit}、S2、S3 切直线速度，{entry} 切回弯道速度。'
+                            text=f'起步按弯道档 {a.curve_hz/a.k:.2f} mm/s。{exit}、S2、S3 切直线速度，{entry} 切回弯道速度。'
                             self.plan_detail.setText(f'{goal}   ·   D502  {a.curve_hz:,} Hz   ·   D504 / D510 / D512  {a.hz:,} Hz')
                         else:
                             text=f'按弯道速度寻位。{entry} 入弯，{exit} 出弯后加速。'
@@ -1155,19 +1155,23 @@ class Studio(QWidget):
             direction='反向' if a.mm<0 else '正向'
             if a.ring:
                 if not self.checked_zones:return
-                try:a=replace(a,zones=self.checked_zones)
+                section=WallRail.describe(self.plan.marker,a)[0] if self.plan.marker is not None else None
+                try:a=replace(a,zones=self.checked_zones,marked_section=section)
                 except (ValueError,RuntimeError) as exc:
                     QMessageBox.warning(self,'分区核对失败',str(exc));return
                 target=(f'累计 {abs(a.mm):g} mm' if a.stop_by=='distance' else
                         f'运行 {a.seconds/TIME[self.old_time]:g} {self.old_time}（{a.seconds:g} s）')
                 description=(f'环形运行，{target}停车，提前 {a.lead:g} s。\n'
-                             '设置方向 M500 并触发 M11、M12。起步沿用弯道速度，出弯后才切换。')
+                             '设置方向 M500 并触发 M11、M12。')
                 if a.map_zones:
                     description=(f'原厂双速 · 四区映射，{target}停车，提前 {a.lead:g} s。\n'
                                  '临时设置四区与方向，逐项回读后触发启停。')
                 elif a.uses_selector:
                     description=(f'S1/S4 双速，{target}停车，提前 {a.lead:g} s。\n'
                                  '向 PLC 提交本次双速请求和心跳，设置方向并触发启停。四区原值保持不变。')
+                start_hz=a.curve_hz if a.two_speed else a.zones[0]
+                description+=(f'\n手动起点为{section or "未标记"}（仅记录）。'
+                              f'按弯道档 {start_hz/a.k:.2f} mm/s（{start_hz:,} Hz）起步。')
             else:
                 description=(f'{abs(a.mm):g} mm    ·    {a.seconds:g} s\n'
                              f'速度 {a.speed:g} mm/s（{a.speed/1000:g} m/s），频率 {a.hz} Hz，目标 {a.sign*a.target:+,} 脉冲。\n'

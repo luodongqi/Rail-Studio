@@ -7,9 +7,9 @@ import time
 
 IP = "192.168.1.5"
 PORT = 502
-CONTROL_TIMEOUT = .25
+READ_LIMIT_MS = 300
+CONTROL_TIMEOUT = READ_LIMIT_MS / 1000
 CONNECT_TIMEOUT = 1.6
-READ_LIMIT_MS = 100
 
 
 class LinkError(ConnectionError):

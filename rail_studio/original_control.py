@@ -34,6 +34,7 @@ class Task:
     curve_speed: float | None = None
     map_zones: bool = False
     start_inputs: tuple | None = None
+    marked_section: str | None = None  # Operator estimate for confirmation and logs only.
 
     def __post_init__(self):
         if not all(map(math.isfinite, (self.mm,self.seconds,self.k,self.lead))):
@@ -157,7 +158,7 @@ class Task:
                   for key,name,old,new in zip(ZONE_KEYS,names,self.zones,self.running_zones)]
             return (f"直线 {self.speed:g} mm/s，弯道 {self.curve_speed:g} mm/s。\n"
                     + "\n".join(rows) + "\n"
-                    "弯道速度起步，出弯或经过 S2/S3 时可能加速。D502 也影响点动。\n"
+                    "出弯或经过 S2/S3 时可能加速。D502 也影响点动。\n"
                     "请确认两台均有足够的入弯减速余量、设备侧限速和断线停车有效。\n"
                     "停稳后核对并恢复。若断线或恢复失败，临时参数可能保留。\n")
         if self.two_speed:
@@ -670,8 +671,8 @@ class Session:
                     raise RuntimeError("运动中频率或方向设置发生变化")
                 if r['read_ms']>READ_LIMIT_MS:
                     raise RuntimeError(delay_reason(r))
-                if now-due>.15:
-                    raise RuntimeError(f"采样延迟 {(now-due)*1000:.1f} ms，超过 150 ms")
+                if now-due>READ_LIMIT_MS/1000:
+                    raise RuntimeError(f"采样延迟 {(now-due)*1000:.1f} ms，超过 {READ_LIMIT_MS} ms")
                 active=r['M21'] and r['D202']==10
                 if self.selector and (r['track_fault'] or r['track_state']==track.FAULT):
                     raise RuntimeError(track.fault_message(r))

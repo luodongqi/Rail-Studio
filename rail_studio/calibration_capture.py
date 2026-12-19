@@ -39,7 +39,7 @@ def count_segment(rows, sign, run, require_auto=False):
         if not i:
             continue
         dt = r["t_s"] - rows[i-1]["t_s"]
-        if not 0 < dt <= .20:
+        if not 0 < dt <= READ_LIMIT_MS / 1000:
             raise ValueError("采集间断，请重新测量")
         p = r["D100"]
         active = r["D202"] == 10 and r["M21"]
