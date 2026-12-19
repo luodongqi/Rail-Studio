@@ -16,7 +16,7 @@ from rail_studio.console_rail import ROOT, single_writer
 from rail_studio.limits import TRIAL_HZ, TRIAL_MM_S, NOMINAL, hz_check
 from rail_studio.plc_link import IP
 from rail_studio.original_control import (
-    ZONE_ADDRS, check_feedback, check_stationary, connect,
+    ZONE_ADDRS, check_feedback, check_stationary, connect, zone_inputs,
 )
 
 KEYS = tuple(f"D{addr}" for addr in ZONE_ADDRS)
@@ -154,6 +154,8 @@ def _check_row(row, position, reverse, expected):
     # Unlike a start request, a setup request must be able to lower a high
     # stationary setpoint. Keep the interlocks and feedback checks in force.
     check_stationary(row)
+    if active := zone_inputs(row):
+        raise RuntimeError("设备速度设置要求变速输入未触发 · " + "、".join(active))
     check_feedback(row)
     hz_check(row["D506"], NOMINAL)
     if row["D0"] != 3 or row["D1002"] or row["D2000"]:

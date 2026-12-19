@@ -491,6 +491,7 @@ class Studio(QWidget):
         self.mode='control'
         self.job=None
         self.checked_zones=()
+        self.checked_inputs=()
         self.suggested_hz=None
         self.issue=''
         self.last_read=None
@@ -1150,6 +1151,7 @@ class Studio(QWidget):
                 QMessageBox.warning(self,'请确认校准配置',self.active.warning);return
             if self.checked is None or time.monotonic()-self.checked>120:
                 QMessageBox.warning(self,'尚未预检','请先点击「检查设备」，通过后两分钟内可启动一次。');return
+            a=replace(a,start_inputs=self.checked_inputs)
             direction='反向' if a.mm<0 else '正向'
             if a.ring:
                 if not self.checked_zones:return
@@ -1170,7 +1172,7 @@ class Studio(QWidget):
                 description=(f'{abs(a.mm):g} mm    ·    {a.seconds:g} s\n'
                              f'速度 {a.speed:g} mm/s（{a.speed/1000:g} m/s），频率 {a.hz} Hz，目标 {a.sign*a.target:+,} 脉冲。\n'
                              f'系数 {a.k:.6f} pulse/mm。会临时写 D502、M500 并触发 M11、M12。')
-            prompt=(f'{IP}  /  站号 1    ·    {direction}  {description}\n{a.confirmation()}'
+            prompt=(f'{IP}  /  站号 1    ·    {direction}  {description}\n{a.input_notice()}{a.confirmation()}'
                     '请核实设备、方向、行程与制停余量。确认有人能独立停车，触摸屏及其他控制端无人同时操作。\n'
                     '断线可能持续运动。确定下发本次实机命令？')
             if QMessageBox.warning(self,'实机运动确认',prompt,QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
@@ -1240,6 +1242,7 @@ class Studio(QWidget):
         elif mode=='check':
             if not self.stop.is_set() and len(self.rows)==4 and 'checked_at' in info:
                 self.checked_zones=tuple(self.rows[-1][key] for key in ZONE_KEYS)
+                self.checked_inputs=info['checked_inputs']
                 self.checked=info['checked_at']
                 hz=self.checked_zones[1]
                 if self.running_task.ring and not self.running_task.two_speed and MIN_HZ<=hz<=max_command_hz(self.k) and hz!=self.running_task.hz:

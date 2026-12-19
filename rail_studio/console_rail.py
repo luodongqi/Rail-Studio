@@ -8,14 +8,14 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from dataclasses import asdict
+from dataclasses import asdict,replace
 from queue import SimpleQueue, Queue, Full
 from threading import Thread,Event
 import tkinter as tk
 from tkinter import ttk,messagebox
 from rail_studio.experiment import record, live, enrich
 from rail_studio.settings_panel import Settings
-from rail_studio.original_control import Session,Task,connect,PERIOD
+from rail_studio.original_control import Session,Task,connect,PERIOD,zone_inputs
 from rail_studio.curve_trace import CurveTrace
 from rail_studio.calibration import Store, NOMINAL, write_json
 from rail_studio.plc_link import LinkError, SlowRead
@@ -109,7 +109,9 @@ def _check(task,stop,notify,root):
     detail=dict(mode='check',task=asdict(task),original={},commands=[],stop_confirmed=False,
                 error=error,link_error=link_error,result={},retries=failures)
     (folder/'trial.json').write_text(json.dumps(detail,ensure_ascii=False,indent=2),encoding='utf8')
-    if not error and checked_at is not None:detail['checked_at']=checked_at
+    if not error and checked_at is not None:
+        detail['checked_at']=checked_at
+        detail['checked_inputs']=zone_inputs(rows[-1])
     return folder,detail
 
 
@@ -286,6 +288,7 @@ class Window:
         self.q=SimpleQueue()
         self.running=False
         self.checked=None
+        self.checked_inputs=()
         self.report=None
         self.stop=Event()
         self.folder=None
@@ -396,9 +399,10 @@ class Window:
             if self.checked is None or time.monotonic()-self.checked>120:
                 messagebox.showwarning('需要预检','请先完成现场只读预检，在两分钟内发起单次运动。')
                 return
+            task=replace(task,start_inputs=self.checked_inputs)
             text=(f'192.168.1.5  /  站号 1\n目标 {task.mm:+g} mm，{task.seconds:g} 秒，{task.hz} pulse/s，{task.hz/task.k:.3f} mm/s。\n'
                   f'系数 {task.k:.6f} pulse/mm。会临时写入 D502、M500 并触发 M11/M12。\n'
-                  f'{task.confirmation()}'
+                  f'{task.input_notice()}{task.confirmation()}'
                   '确认已核实设备身份、速度和行程范围，现场有人可独立停车，触摸屏无人同时操作。\n'
                   '断线可能持续运动。确认执行本次实机任务？')
             if not messagebox.askyesno('实机运动确认',text,default='no'):return
@@ -460,6 +464,7 @@ class Window:
                     text='只读监测结束 · 已自动保存，可导出带时间戳的 CSV 或整套 ZIP' if self.folder else '未收到采样数据'
                 elif info['mode']=='check':
                     self.checked=info['checked_at']
+                    self.checked_inputs=info['checked_inputs']
                     text='只读预检通过。未测试写入或停车能力。'
                 else:
                     v=info['result']

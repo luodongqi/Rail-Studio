@@ -18,6 +18,7 @@ PERIOD = .05
 STABLE_SAMPLES = 6
 ZONE_ADDRS = (502,504,510,512)
 ZONE_KEYS = tuple(f"D{i}" for i in ZONE_ADDRS)
+ZONE_INPUTS = ('X3','X4','X5','X6')
 RING_COUNT_LIMIT = 2**31-1-3*PLC_MAX_HZ
 FIELDS = [0,100,200,202,506,1000,1002,1200,2000,2002]
 
@@ -32,6 +33,7 @@ class Task:
     zones: tuple = ()
     curve_speed: float | None = None
     map_zones: bool = False
+    start_inputs: tuple | None = None
 
     def __post_init__(self):
         if not all(map(math.isfinite, (self.mm,self.seconds,self.k,self.lead))):
@@ -140,6 +142,12 @@ class Task:
     def check_calibration(self):
         if self.project_run:
             raise ValueError(f"距离校准限定 {TRIAL_DISTANCE_MM} mm、{TRIAL_MM_S} mm/s、{TRIAL_HZ} Hz 以内。项目速度请使用「运动控制」。")
+
+    def input_notice(self):
+        if not self.start_inputs:return ""
+        notice=f"预检时 {'、'.join(self.start_inputs)} 已触发。请现场核对平台位置、传感器和驶离方向。"
+        if not self.ring:notice+="单段仅可向直线段驶离。"
+        return notice+"\n"
 
     def confirmation(self):
         if self.map_zones:
@@ -295,6 +303,11 @@ def interlocks(r):
     return [k for k in ('X1','X2','M10','M13','M50','M51','M501','D200') if r[k]]
 
 
+def zone_inputs(r, previous=None):
+    """Active zone inputs, or only rising edges when a previous sample is given."""
+    return tuple(k for k in ZONE_INPUTS if r[k] and (previous is None or not previous[k]))
+
+
 IDLE_KEYS = ('M11','M12','M21','D202','SM460','D1200','D1000')
 
 
@@ -342,14 +355,16 @@ def check_feedback(r):
         speed_check(r[key]*2.4765)
 
 
-def check_stationary(r):
-    blocked=interlocks(r)+[k for k in ('X3','X4','X5','X6') if r[k]]
+def check_stationary(r, start_inputs=None):
+    blocked=interlocks(r)
     reasons=[]
-    names={'X1':'伺服报警','X2':'急停','X3':'变速 A','X4':'变速 B','X5':'减速','X6':'加速','D200':'复位'}
+    names={'X1':'伺服报警','X2':'急停','D200':'复位'}
     if blocked:
-        reasons.append("联锁或区段信号 " + "、".join(f"{k} {names.get(k,'')}".strip() for k in blocked))
+        reasons.append("联锁信号 " + "、".join(f"{k} {names.get(k,'')}".strip() for k in blocked))
     if not idle(r):
         reasons.append("尚未空闲 " + "、".join(f"{k}={r[k]:g}" for k in IDLE_KEYS if r[k]))
+    if start_inputs is not None and zone_inputs(r)!=start_inputs:
+        reasons.append("变速输入与预检不符，请重新检查")
     if r['read_ms']>READ_LIMIT_MS:
         if not reasons:
             raise SlowRead("禁止启动 · "+delay_reason(r))
@@ -359,19 +374,24 @@ def check_stationary(r):
 
 
 def verify(r,task=None,*,applied=True):
-    speed_guard(r,task)
-    check_stationary(r)
+    # Before a single-segment write, validate the original low-speed settings.
+    speed_guard(r,task if applied or (task and task.ring) else None)
+    check_stationary(r,task.start_inputs if task else None)
     if task and task.ring:
         task.check_zones(tuple(r[k] for k in ZONE_KEYS),applied=applied)
         if task.map_zones and (r['D0']!=3 or r['D1002'] or r['D2000']):
             raise RuntimeError("四区映射未确认设备处于静止状态")
+        # FB_RailS1S4 v1 faults on an occupied endpoint while arming.
+        if task.uses_selector and (r['X5'] or r['X6']):
+            raise RuntimeError("S1/S4 双速 PLC 要求启动前 X5 和 X6 均未触发")
         if task.uses_selector and not applied:
             track.require_ready(r)
             track.check_limits(r,task)
         return
-    if task and r['D502']!=task.hz:
-        raise RuntimeError("启动前频率与本次任务不匹配")
-    if task is None and not MIN_HZ<=r['D502']<=TRIAL_HZ:
+    if task and applied:
+        if r['D502']!=task.hz:
+            raise RuntimeError("启动前频率与本次任务不匹配")
+    elif not MIN_HZ<=r['D502']<=TRIAL_HZ:
         raise RuntimeError("原 D502 不在可恢复的调试范围，拒绝改写")
 
 
@@ -441,9 +461,11 @@ class Session:
         first=None
         for i in range(4):
             r=self.get('预检')
-            verify(r,self.task if self.task.ring else None,applied=False)
+            verify(r,self.task,applied=False)
             if first and any(r[k]!=first[k] for k in ('D100','M500',*ZONE_KEYS)):
                 raise RuntimeError("预检期间位置或参数变化")
+            if first and zone_inputs(r)!=zone_inputs(first):
+                raise RuntimeError("预检期间变速输入发生变化")
             if first and self.task.uses_selector:
                 if first['track_scan']==r['track_scan']:
                     raise RuntimeError("双速 PLC 扫描计数未更新")
@@ -483,7 +505,7 @@ class Session:
     def _mapping_snapshot(self,phase,expected,position=None,*,restoring):
         r=self.get(phase)
         if not restoring:
-            check_stationary(r)
+            check_stationary(r,self.task.start_inputs)
         if (not idle(r) or interlocks(r) or r['D0']!=3 or r['D1002'] or r['D2000']
                 or r['read_ms']>READ_LIMIT_MS):
             raise RuntimeError(f"{phase}未确认静止、联锁或通信状态异常")
@@ -567,6 +589,8 @@ class Session:
         a.__post_init__()
         if a.ring and not a.zones:raise RuntimeError("环形任务缺少已确认的四区读数")
         r=self.preflight()
+        if a.start_inputs is None and zone_inputs(r):
+            raise RuntimeError("起点变速输入未经确认，请重新预检")
         self.old={k:r[k] for k in ((*ZONE_KEYS,'M500') if a.ring else ('D502','M500'))}
         if a.map_zones and not self.save_original:
             raise RuntimeError("缺少四区写前备份，禁止启动")
@@ -633,8 +657,11 @@ class Session:
                 speed_guard(r,a)
                 now=p.clock()
                 elapsed=now-start
-                stop_bits=('M12',) if a.ring else ('M12','X3','X4','X5','X6')
-                blocked=interlocks(r)+[k for k in stop_bits if r[k]]
+                blocked=interlocks(r)
+                if r['M12']:blocked.append('M12')
+                if not a.ring:
+                    # The first comparison uses the verified pre-start sample.
+                    blocked.extend(zone_inputs(r,self.rows[-2]))
                 if blocked:
                     raise RuntimeError("联锁、现场停止或变速区触发 · "+"、".join(blocked))
                 if a.ring:

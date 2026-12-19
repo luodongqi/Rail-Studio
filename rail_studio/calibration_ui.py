@@ -1,6 +1,7 @@
 """Qt workflow for measuring, verifying and restoring the pulse scale."""
 import math
 import time
+from dataclasses import replace
 from queue import SimpleQueue
 from threading import Event, Thread
 from uuid import uuid4
@@ -266,6 +267,7 @@ class CalibrationDialog(QDialog):
         self.samples = []
         self.stage = 0
         self.result = self.pending = self.checked = self.busy = None
+        self.checked_inputs = ()
         self.last_read = None
         self.site_error = False
         self.events = SimpleQueue()
@@ -650,10 +652,12 @@ class CalibrationDialog(QDialog):
                 if not self.prechecked():
                     self.message("请先完成只读预检，两分钟内可确认一次运动。", True)
                     return
+                task = replace(task, start_inputs=self.checked_inputs)
                 if not confirm(self, "校准 · 确认实机运动",
                     f"192.168.1.5 / 站号 1    {self.direction.currentText()}    {task.mm:+g} mm    {task.seconds:g} s\n"
                     f"起点 {self.first.text()} {self.unit.currentText()}    {self.read_hint.text()}\n"
                     f"{fmt(task.k)} pulse/mm    {task.hz} Hz    提前停车 {task.lead:g} s\n"
+                    f"{task.input_notice()}"
                     "会临时写 D502、M500 并触发 M11、M12。断线可能持续运动。\n"
                     "确认方向、行程、速度及制停余量，现场有人能独立停车，无人同时操作触摸屏。下发本次指令？"):
                     return
@@ -673,7 +677,7 @@ class CalibrationDialog(QDialog):
                     _, info = trial("check", task, self.stop, self.events.put)
                     if info["error"]:
                         raise RuntimeError(info["error"])
-                    value = info["checked_at"]
+                    value = info["checked_at"], info["checked_inputs"]
                 else:
                     value = capture(mode, task, sign, self.stop, self.events.put)
                 self.events.put((value, ""))
@@ -705,7 +709,7 @@ class CalibrationDialog(QDialog):
                 extra = {WATCH:"仅结束记录，不会停止电机。", CONTROL:"请立即核对现场停机及参数。"}
                 self.message((error or "已取消")+"  "+extra.get(job, ""), True)
             elif job == "预检":
-                self.checked = value
+                self.checked, self.checked_inputs = value
                 self.message("只读预检通过，2 分钟内可确认一次实机运动。")
                 self.update_check()
             else:
