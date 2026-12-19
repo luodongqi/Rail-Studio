@@ -15,16 +15,15 @@ from PySide6.QtWidgets import (QApplication,QWidget,QLabel,QFrame,QPushButton,QV
     QHBoxLayout,QComboBox,QLineEdit,QMessageBox,QFileDialog,QButtonGroup,QScrollArea,QSizePolicy,QMenu)
 from rail_studio.console_rail import trial,export_files,ROOT,speed_summary
 from rail_studio.original_control import Task,PERIOD,ZONE_KEYS
-from rail_studio.experiment import Move,demo,enrich,SENSORS
+from rail_studio.experiment import Move,enrich,SENSORS
 from rail_studio.limits import PAIRS,DISTANCE,SPEED,TIME,MAX_SEGMENT_MM,MAX_MM_S,MIN_HZ,max_command_hz,solve
-from rail_studio.calibration import Store, NOMINAL, check_k, DEMO
+from rail_studio.calibration import Store, NOMINAL, check_k
 from rail_studio.calibration_ui import CalibrationDialog, HistoryDialog, confirm
 from rail_studio.zone_ui import SpeedDialog
 from rail_studio.track import SENSORS as TRACK_SENSORS
 from rail_studio.diagnostic_ui import DiagnosticDialog
 from rail_studio.plc_link import IP, PORT, LinkError, READ_LIMIT_MS
 
-OFFLINE = ('profile', 'simulation')
 MAPPED = '原厂双速 · 四区映射'
 FOUR_ZONE = '原厂四区'
 SELECTOR = 'S1 / S4 双速'
@@ -285,6 +284,7 @@ class TravelPlan(QWidget):
     def __init__(self):
         super().__init__()
         self.task=None
+        self.profile=None
         self.setMinimumHeight(145)
         self.setMouseTracking(True)
         self.marker = None
@@ -310,11 +310,13 @@ class TravelPlan(QWidget):
         self.marker_bar.hide()
 
     def set_task(self, task):
-        self.task = task
+        self.profile = task if isinstance(task, Move) else None
+        self.task = task if isinstance(task, Task) else None
         self.dragging = False
         self.unsetCursor()
-        self.marker_bar.setVisible(bool(task and task.ring))
-        if task and task.ring:
+        ring = bool(self.task and self.task.ring)
+        self.marker_bar.setVisible(ring)
+        if ring:
             self.update_marker()
         else:
             self.update()
@@ -370,6 +372,20 @@ class TravelPlan(QWidget):
         p.setPen(Qt.NoPen)
         p.setBrush(QColor('#f4f8fe'))
         p.drawRoundedRect(QRectF(self.rect()),12,12)
+        if self.profile:
+            move=self.profile
+            left,right,top,bottom=40,self.width()-40,48,self.height()-42
+            ramp=(right-left)*move.ramp/move.duration
+            p.setPen(QPen(QColor('#c5d8ed'),1))
+            p.drawLine(QPointF(left,bottom),QPointF(right,bottom))
+            p.setPen(QPen(QColor(BLUE),3))
+            p.drawPolyline([QPointF(left,bottom),QPointF(left+ramp,top),
+                            QPointF(right-ramp,top),QPointF(right,bottom)])
+            p.setPen(QColor(NAVY))
+            p.drawText(QRectF(0,10,self.width(),30),Qt.AlignCenter,f'峰速 {abs(move.peak):.5g} mm/s')
+            p.drawText(QRectF(left,bottom,80,32),Qt.AlignLeft|Qt.AlignVCenter,'0 s')
+            p.drawText(QRectF(right-120,bottom,120,32),Qt.AlignRight|Qt.AlignVCenter,f'{move.duration:g} s')
+            return
         a=self.task
         if not a:
             p.setPen(QColor(MUTED))
@@ -471,7 +487,7 @@ class Studio(QWidget):
         self.resize(min(area.width()-42,1440),min(area.height()-72,909))
         self.running=False;self.checked=None;self.folder=None;self.stop=Event()
         self.queue=SimpleQueue();self.rows=deque(maxlen=2700);self.cursor=None
-        self.visible=[];self.bounds=(0,10);self.old_units=('mm','mm/s');self.old_time='秒';self.preview=False
+        self.visible=[];self.bounds=(0,10);self.old_units=('mm','mm/s');self.old_time='秒'
         self.mode='control'
         self.job=None
         self.checked_zones=()
@@ -505,9 +521,7 @@ class Studio(QWidget):
         self.history=self.menu.addAction('校准历史',self.open_history)
         self.defaults=self.menu.addAction('恢复默认系数',self.restore_default)
         self.menu.addSeparator()
-        self.offline_actions={}
-        for mode,title in [('simulation','离线模拟'),('profile','离线梯形规划')]:
-            self.offline_actions[mode]=self.menu.addAction(title,lambda checked=False,m=mode:self.select(m))
+        self.menu.addAction('离线梯形规划',lambda: self.select('profile'))
         bar.addWidget(self.tools);bar.addStretch()
         bar.addWidget(badge('chip','#9fb8da',19))
         bar.addWidget(label(f'{IP}:{PORT}   /   ID 1','endpoint'))
@@ -528,15 +542,15 @@ class Studio(QWidget):
         right.addWidget(self.graphs,1)
         content=right
         right=box(self.graphs,True,gap=10)
-        row=box(gap=10);right.addLayout(row);self.metrics=[];self.captions=[];self.suffixes=[]
+        row=box(gap=10);right.addLayout(row);self.metrics=[]
         for name,symbol,col,unit in [('累计路程','path',BLUE,'mm'),('本段位移','arrow',BLUE,'mm'),('轴位置','target',BLUE,'mm'),('计算速度','speed',TEAL,'mm/s'),('自动指令','pulse',AMBER,'mm/s')]:
             tile=card(row,True,10,4,1);line=box(gap=5)
-            caption=label(name,'muted');self.captions.append((caption,name))
+            caption=label(name,'muted')
             line.addWidget(badge(symbol,col));line.addWidget(caption);line.addStretch()
             tile.addLayout(line);val=NumberLabel('—');val.setObjectName('reading')
             val.setMinimumWidth(30)
             val.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
-            suffix=label(unit,'unit');self.suffixes.append((suffix,unit))
+            suffix=label(unit,'unit')
             tile.addWidget(val);tile.addWidget(suffix);self.metrics.append(val)
         self.charts=[]
         self.quantity=combo(['累计路程','本段位移','轴位置']);self.quantity.setObjectName('small')
@@ -716,9 +730,9 @@ class Studio(QWidget):
         ring=self.stop_by!='segment'
         self.strategy_row.setVisible(expanded and ring)
         self.lines[3][0].setVisible(expanded)
-        self.lines[4][0].setVisible(expanded and self.mode in ('control','simulation'))
+        self.lines[4][0].setVisible(expanded and self.mode=='control')
         detail=self.strategy.currentText() if ring else '脉冲系数'
-        if not ring and self.mode in ('control','simulation'):
+        if not ring and self.mode=='control':
             detail+=' / 提前停车'
         self.advanced.setText(('收起参数  ▴' if expanded else '更多参数  ▾') + '    ·    '+detail)
 
@@ -775,10 +789,7 @@ class Studio(QWidget):
         self.checked=None
         self.sync_actions()
         dialog=CalibrationDialog(self,self.store,k)
-        if self.mode in OFFLINE:
-            dialog.source.setCurrentText(DEMO)
-        else:
-            dialog.direction.setCurrentIndex(self.dirgroup.checkedId())
+        dialog.direction.setCurrentIndex(self.dirgroup.checkedId())
         accepted=dialog.exec()
         if dialog.last_read or dialog.site_error:
             self.plan.clear_marker()
@@ -813,12 +824,13 @@ class Studio(QWidget):
 
     def select(self,mode):
         if self.running:return
+        if mode not in ('control','monitor','profile'):raise ValueError(mode)
         self.mode=mode
         self.checked=None
         for key,widget in self.nav.items():
             widget.setChecked(key==mode)
-        self.tools.setText(self.offline_actions[mode].text()+'  ▾' if mode in OFFLINE else '更多工具  ▾')
-        self.title.setText(dict(control='单段运动',monitor='只读监测',profile='梯形规划',simulation='离线模拟')[mode])
+        self.tools.setText('离线梯形规划  ▾' if mode=='profile' else '更多工具  ▾')
+        self.title.setText(dict(control='单段运动',monitor='只读监测',profile='梯形规划')[mode])
         self.preset.model().item(self.preset.count()-1).setEnabled(mode!='profile')
         self.folder=None;self.export.setEnabled(False);self.report.setEnabled(False)
         self.monitor_hint.setVisible(mode=='monitor')
@@ -826,38 +838,34 @@ class Studio(QWidget):
         for w in (*self.motion_widgets,self.preset):
             w.setVisible(mode!='monitor')
         self.lines[5][0].setVisible(self.profile)
-        self.limit.setText(f'单段 ≤ {MAX_SEGMENT_MM:,} mm   ·   速度 ≤ {MAX_MM_S/1000:g} m/s   ·   1–120 s' if mode in ('control','simulation') else
+        self.limit.setText(f'单段 ≤ {MAX_SEGMENT_MM:,} mm   ·   速度 ≤ {MAX_MM_S/1000:g} m/s   ·   1–120 s' if mode=='control' else
                            '规划峰速 ≤ 3 m/s' if self.profile else '')
         self.limit.setVisible(mode!='monitor')
-        self.period.setVisible(not self.profile)
-        for i,((cap,name),(suffix,unit)) in enumerate(zip(self.captions,self.suffixes)):
-            cap.setText(['规划路程','目标位移','运动时长','平均速率','峰值速率'][i] if self.profile else name)
-            suffix.setText('s' if self.profile and i==2 else unit)
-        self.go.setText(dict(profile='生成曲线报告',simulation='运行模拟',control='确认实机运动',monitor='开始监测')[mode])
+        self.go.setVisible(not self.profile)
+        self.go.setText('开始监测' if mode=='monitor' else '确认实机运动')
         self.halt.setText('结束记录' if mode=='monitor' else '请求停止')
         self.halt.setVisible(not self.profile)
         self.check_button.setVisible(mode=='control')
-        self.diagnostic.setVisible(mode not in OFFLINE)
-        self.warning.setText(dict(profile='仅预览加减速曲线，输入的是平均速度。',simulation='使用模拟 PLC，不会操作导轨。',
+        self.diagnostic.setVisible(not self.profile)
+        self.warning.setText(dict(profile='仅计算梯形规划，输入的是平均速度。',
                                   monitor='只读记录，结束监测不会停止电机。',
                                   control='须有人值守并能独立停车。断线可能持续运动，软件停止不能替代现场急停。')[mode])
         self.warning.setStyleSheet('color:#a43227' if mode=='control' else 'color:#56708d')
         self.message.setStyleSheet('')
         self.message.setText(dict(control='设置方向、距离和速度，再点「检查设备」。检查只读，不会启动导轨。',
                                   monitor='点击「开始监测」读取现场数据。运动控制已自带记录，无需另开监测。',
-                                  profile='预览含起止各 0.5 秒静止段。悬停查看同一时刻的距离与速度。',
-                                  simulation='仅在电脑上模拟一次运动，记录标注为模拟数据。')[mode])
-        self.rows.clear();self.preview=False
+                                  profile='调整参数即可查看计算结果，不采集设备数据，不生成实验报告。')[mode])
+        self.rows.clear()
         self.set_link(self.link_state,self.link_color)
         self.refresh()
 
     def set_link(self,state,color):
         self.link_state,self.link_color=state,color
-        offline=self.mode in OFFLINE
+        offline=self.profile
         self.link.setText('离线工具' if offline else state)
         self.link.setStyleSheet('color:'+ (BLUE if offline else color))
         if offline:
-            self.read_info.setText('使用合成数据，不连接 PLC。')
+            self.read_info.setText('仅计算规划参数，不连接 PLC。')
         elif self.last_read:
             stamp,ms=self.last_read
             self.read_info.setText(f'最近完整读取  {stamp}    ·    {ms:.1f} ms / 轮')
@@ -897,7 +905,7 @@ class Studio(QWidget):
 
     @property
     def stop_by(self):
-        if self.mode not in ('control','simulation'):return 'segment'
+        if self.mode!='control':return 'segment'
         return ('segment','distance','time')[self.route.currentIndex()]
 
     @property
@@ -1002,11 +1010,11 @@ class Studio(QWidget):
         if ring and self.checked is not None:
             self.checked=None
             self.message.setText('环形参数已改变，请重新检查设备。')
-        self.route_row.setVisible(self.mode in ('control','simulation'))
+        self.route_row.setVisible(self.mode=='control')
         self.pair_row.setVisible(not ring and self.mode!='monitor')
         self.preset.setVisible(not ring and self.mode!='monitor')
-        if self.mode in ('control','simulation'):
-            self.title.setText(('环形运行' if ring else '单段运动') if self.mode=='control' else '离线模拟')
+        if self.mode=='control':
+            self.title.setText('环形运行' if ring else '单段运动')
             self.limit.setText('直线 ≤ 3 m/s    ·    弯道 ≤ 200 mm/s' if self.two_speed else
                                '分区按 PLC 设置，按指定条件停车。' if ring else
                                f'单段 ≤ {MAX_SEGMENT_MM:,} mm   ·   速度 ≤ {MAX_MM_S/1000:g} m/s   ·   1–120 s')
@@ -1017,6 +1025,10 @@ class Studio(QWidget):
         self.plan_labels[1].setText('直线速度' if self.two_speed else '弯后速度' if ring else '设定速度')
         self.plan_labels[2].setText('目标时长' if self.stop_by=='time' else '实际用时' if ring else '预计用时')
         self.plan_units[2].setText(self.old_time if self.stop_by=='time' else 's')
+        if self.profile:
+            self.plan_tag.setText('梯形规划  ·  仅计算')
+            self.plan_labels[1].setText('峰值速率')
+            self.plan_note.setText('起止速度均为零，加速和减速时间相同。图中为规划速率。')
         for i,n in enumerate(['运动距离','运动时间','平均速度' if self.profile else '运动速度']):
             self.lines[i][0].setVisible(self.mode!='monitor' and not (ring and idx==i))
             if ring and i==2:n='直线速度' if self.two_speed else '弯后速度'
@@ -1024,7 +1036,7 @@ class Studio(QWidget):
             self.inputs[i].setReadOnly(idx==i)
         if self.mode!='monitor':
             self.inputs[idx].clear()
-        self.rows.clear();self.preview=False
+        self.rows.clear()
         self.folder=None;self.export.setEnabled(False);self.report.setEnabled(False)
         self.valid=False
         plan_task=None
@@ -1033,11 +1045,11 @@ class Studio(QWidget):
         try:
             a=self.task();self.k=a.k
             if self.profile:
-                self.planned=[abs(a.distance),a.distance,a.duration,abs(a.distance/a.duration),abs(a.peak)]
-                text=f'峰值速度   {abs(a.peak):.2f} mm/s\n目标脉冲   {a.pulses:+,}'
-                self.preview=True
-                for row in demo(a,PERIOD):
-                    self.append(row)
+                plan_task=a
+                for w,value in zip(self.plan_values,(a.distance,abs(a.peak),a.duration)):
+                    w.setText(f'{value:.6g}')
+                self.plan_detail.setText(a.summary())
+                text=f'加速度   {a.accel:.5g} mm/s²\n目标脉冲   {a.pulses:+,}'
             elif self.mode=='monitor':
                 text='距离按当前脉冲系数估算。\nD100 可能在自动启动时清零。'
             elif self.mode=='control':
@@ -1063,12 +1075,6 @@ class Studio(QWidget):
                         else:
                             text=f'按弯道速度寻位。{entry} 入弯，{exit} 出弯后加速。'
                     if idx==0:text+='计时从启动开始。'
-            elif ring:
-                text=('模拟原厂四区切换。出弯、S2、S3 均调用同一直线速度。' if self.map_zones else
-                      '模拟 S1/S4 边界切换，S2/S3 不改速。轨道尺寸为演示值。' if self.two_speed else
-                      '模拟按弯道、弯后速度交替运行，分区时序为合成数据。')
-            else:
-                text=f'频率   {a.hz:,} Hz\n目标脉冲   {a.sign*a.target:+,}'
             self.summary.setStyleSheet('')
             self.valid=True
         except (ValueError,OverflowError) as exc:
@@ -1080,7 +1086,7 @@ class Studio(QWidget):
         if not ring or self.mode!='control':
             self.plan.clear_marker()
         self.plan.set_task(plan_task)
-        self.show_plan(self.mode=='control')
+        self.show_plan(self.mode!='monitor')
         self.sync_actions()
         self.display()
 
@@ -1096,15 +1102,15 @@ class Studio(QWidget):
     def redraw(self,*_):
         end=self.rows[-1]['t_s'] if self.rows else 0
         window=[10,30,60][self.period.currentIndex()]
-        left=0 if self.preview or self.mode=='profile' else max(0,end-window)
+        left=max(0,end-window)
         self.bounds=(left,max(end,left+1) if self.rows else window)
         self.visible=[r for r in self.rows if r['t_s']>=left]
         for chart in self.charts:chart.update()
 
     def display(self):
         row=self.rows[-1] if self.rows else {}
-        for i,(w,k) in enumerate(zip(self.metrics,('path_mm','segment_mm','position_mm','D1200','auto_cmd'))):
-            v=self.planned[i] if self.profile and row else row.get(k)
+        for w,k in zip(self.metrics,('path_mm','segment_mm','position_mm','D1200','auto_cmd')):
+            v=row.get(k)
             w.setText('—' if v is None else f'{v:.2f}' if abs(v)<100000 else f'{v:.5g}')
         for i,(w,txt) in enumerate(self.bits):
             if self.two_speed and i>=3:
@@ -1119,10 +1125,10 @@ class Studio(QWidget):
             w.setText(('—  ' if v is None else '●  ' if v else '○  ')+txt)
             w.setStyleSheet(f'background:{bg};color:{fg};padding:5px 1px;border-radius:6px;font-size:12px')
         if row:
-            stamp='模拟' if row['pc_time']=='SIM' else row['pc_time'][11:19]
+            stamp=row['pc_time'][11:19]
             self.raw.setText(f"{stamp}    ·    D100  {row['D100']:,}    ·    M21  {row['M21']}    ·    #{row['sample_id']}    ·    {row['t_s']:.3f} s")
             self.raw.setToolTip('   '.join(f'{k} = {row[k]}' for k in ('D502','M500','SM460','D506','read_ms') if k in row))
-            self.source.setText('离线预览  ·  合成数据' if self.preview else ('模拟数据' if row['pc_time']=='SIM' else row['pc_time'][11:23]))
+            self.source.setText(row['pc_time'][11:23])
         else:
             self.raw.setText('尚无采样');self.raw.setToolTip('');self.source.setText('等待数据')
         self.redraw()
@@ -1132,7 +1138,7 @@ class Studio(QWidget):
             self.launch('check')
 
     def start(self):
-        if not self.running:
+        if not self.running and not self.profile:
             self.launch(self.mode)
 
     def launch(self,mode):
@@ -1176,15 +1182,14 @@ class Studio(QWidget):
         self.running_task=a
         self.slow_poll=False
         self.issue=''
-        self.folder=None;self.rows.clear();self.preview=False;self.display()
+        self.folder=None;self.rows.clear();self.display()
         self.show_plan(mode=='check')
         for w in self.locked_widgets():w.setEnabled(False)
-        self.halt.setEnabled(mode not in ('check','profile'))
+        self.halt.setEnabled(mode!='check')
         self.message.setStyleSheet('')
         self.message.setText('正在只读预检。通信超时最多重试三次，须连续四轮通过。' if mode=='check' else '准备中…')
-        if mode not in OFFLINE:
-            self.set_link('正在连接',BLUE)
-            self.check_button.setText('正在预检…' if mode=='check' else '单次任务执行中')
+        self.set_link('正在连接',BLUE)
+        self.check_button.setText('正在预检…' if mode=='check' else '单次任务执行中')
         def run():
             try:
                 result=trial(mode,a,self.stop,self.queue.put)
@@ -1216,17 +1221,16 @@ class Studio(QWidget):
         self.report.setEnabled(bool(folder and (folder/'index.html').exists()))
         self.export.setEnabled(bool(folder and self.rows and (folder/'samples.csv').is_file()))
         error=info.get('error','')
-        if mode not in OFFLINE:
-            if mode=='control' and info.get('commands') and not info.get('stop_confirmed'):
-                self.set_link('停机状态待核实','#b52d3a')
-            elif info.get('link_error'):
-                self.set_link(info['link_error'],'#b52d3a')
-            elif not self.rows:
-                self.set_link('本次无完整数据',MUTED)
-            elif self.slow_poll:
-                self.set_link('读取曾超限','#b05015')
-            else:
-                self.set_link('PLC 已响应 · 读取已结束','#007763')
+        if mode=='control' and info.get('commands') and not info.get('stop_confirmed'):
+            self.set_link('停机状态待核实','#b52d3a')
+        elif info.get('link_error'):
+            self.set_link(info['link_error'],'#b52d3a')
+        elif not self.rows:
+            self.set_link('本次无完整数据',MUTED)
+        elif self.slow_poll:
+            self.set_link('读取曾超限','#b05015')
+        else:
+            self.set_link('PLC 已响应 · 读取已结束','#007763')
         if error:
             text=error
             if info.get('commands') and not info.get('stop_confirmed'):
@@ -1250,13 +1254,10 @@ class Studio(QWidget):
                 text='预检未完成，请重新检查。'
         elif mode=='monitor':
             text='只读监测结束。停止记录不会停止电机。'
-        elif mode=='profile':
-            text=info['summary']
         else:
             v=info['result']
-            title='模拟完成' if mode=='simulation' else '已确认静止'
             diff=f"时间偏差 {v['time_error_s']:+.3f} s" if v['error_mm'] is None else f"估算偏差 {v['error_mm']:+.2f} mm"
-            text=f"{title}   ·   估算位移 {v['position_mm']:.2f} mm   ·   脉冲窗口 {v['pulse_window_s']:.3f} s   ·   {diff}"
+            text=f"已确认静止   ·   估算位移 {v['position_mm']:.2f} mm   ·   脉冲窗口 {v['pulse_window_s']:.3f} s   ·   {diff}"
             if info.get('mapping_restored'):text+='   ·   四区与方向已恢复'
             elif info.get('d504_restored'):text+='   ·   D504 已恢复'
             text+="\n"+speed_summary(v)
@@ -1276,20 +1277,18 @@ class Studio(QWidget):
                 self.issue=item['issue']
                 self.message.setStyleSheet('color:#ba2939;font-weight:bold')
                 self.message.setText(self.issue)
-                if self.job not in OFFLINE:self.set_link('任务中断','#b52d3a')
+                self.set_link('任务中断','#b52d3a')
             else:
                 self.append(item);dirty=True
-                if self.job not in OFFLINE:
-                    self.last_read=(item['pc_time'][11:19],item['read_ms'])
-                    self.slow_poll |= item['read_ms']>READ_LIMIT_MS
+                self.last_read=(item['pc_time'][11:19],item['read_ms'])
+                self.slow_poll |= item['read_ms']>READ_LIMIT_MS
         if dirty:
             if self.running and not self.stop.is_set() and not self.issue:
                 r=self.rows[-1]
-                if self.job not in OFFLINE:
-                    if r['read_ms']>READ_LIMIT_MS:
-                        self.set_link('读取超限','#b05015')
-                    else:
-                        self.set_link('PLC 读取中',TEAL)
+                if r['read_ms']>READ_LIMIT_MS:
+                    self.set_link('读取超限','#b05015')
+                else:
+                    self.set_link('PLC 读取中',TEAL)
                 self.message.setText(f"{r.get('phase','采集')}   ·   {r['pc_time']}    /    {r['read_ms']:.1f} ms 每轮    /    距离按脉冲估算")
                 if r.get('phase')=='运动' and self.running_task.ring:
                     task=self.running_task

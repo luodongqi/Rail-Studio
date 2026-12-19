@@ -6,11 +6,11 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from threading import Event
-from rail_studio.experiment import NOMINAL, bits
+from rail_studio.experiment import bits
 from rail_studio.rail import read_words, receive, snapshot
-from rail_studio.limits import (speed_check, hz_check, max_command_hz, segment_speed,
+from rail_studio.limits import (NOMINAL, speed_check, hz_check, max_command_hz, segment_speed,
     MAX_SEGMENT_MM, MAX_MM_S, MIN_HZ, PLC_MAX_HZ, TRIAL_HZ, TRIAL_MM_S, TRIAL_DISTANCE_MM)
-from rail_studio.plc_link import IP, READ_LIMIT_MS, LinkError, ReadCycle, SlowRead, delay_reason, open_socket
+from rail_studio.plc_link import READ_LIMIT_MS, LinkError, ReadCycle, SlowRead, delay_reason, open_socket
 from rail_studio.limits import MAX_CURVE_MM_S, PLC_CURVE_HZ
 from rail_studio import track
 
@@ -85,8 +85,16 @@ class Task:
         return self.two_speed and not self.map_zones
 
     @property
+    def curve_limit_hz(self):
+        return min(math.floor(MAX_CURVE_MM_S*self.k),PLC_CURVE_HZ)
+
+    @property
     def curve_hz(self):
-        return min(round(self.curve_speed*self.k),math.floor(MAX_CURVE_MM_S*self.k),PLC_CURVE_HZ)
+        return min(round(self.curve_speed*self.k),self.curve_limit_hz)
+
+    def original_zone_limit(self,key):
+        if not self.map_zones:return TRIAL_HZ
+        return self.curve_limit_hz if key=='D502' else max_command_hz(self.k)
 
     @property
     def running_zones(self):
@@ -105,8 +113,11 @@ class Task:
                           for key,want,got in zip(ZONE_KEYS,expected,values) if want!=got)
             raise RuntimeError("分区速度发生变化，请停机核对 · "+diff)
         if self.two_speed:
-            if not (self.map_zones and applied) and any(x>TRIAL_HZ for x in values):
-                raise ValueError("原分区频率超出低速范围，请先核对四区")
+            if not (self.map_zones and applied):
+                for key,value in zip(ZONE_KEYS,values):
+                    limit=self.original_zone_limit(key)
+                    if value>limit:
+                        raise ValueError(f"原 {key}={value} 超出分区上限 {limit} Hz")
             return
         if not applied and values[1]!=self.hz and values[1]>TRIAL_HZ:
             raise ValueError("原 D504 超出可恢复的分区范围，请先核对设备速度")
@@ -167,10 +178,10 @@ class Task:
 
 
 class PLC:
-    def __init__(self,sock,clock=time.monotonic,sleep=time.sleep):
+    def __init__(self,sock):
         self.s=sock
-        self.clock,self.sleep=clock,sleep
-        self.zero=clock()
+        self.clock,self.sleep=time.monotonic,time.sleep
+        self.zero=self.clock()
         self.tid=100
         self.selector=None
 
@@ -178,11 +189,10 @@ class PLC:
         start=self.clock()
         cycle=ReadCycle(self.clock)
         stamp,t,d=snapshot(self.s,1,cycle)
-        simulated=self.clock is not time.monotonic
-        ts=(self.clock() if simulated else t)-self.zero
+        ts=t-self.zero
         x=cycle.read("X0–X6",bits,self.s,2,0x6000,7,8)
         tx=self.clock()-self.zero
-        xstamp="SIM" if simulated else datetime.now().astimezone().isoformat(timespec="milliseconds")
+        xstamp=datetime.now().astimezone().isoformat(timespec="milliseconds")
         m=cycle.read("M10–M51",bits,self.s,1,10,42,9)
         mode=cycle.read("M500–M501",bits,self.s,1,500,2,10)
         busy=cycle.read("SM460",bits,self.s,1,0x4000+460,1,11)[0]
@@ -198,10 +208,10 @@ class PLC:
         if not all(math.isfinite(v) for v in d.values()):
             raise ValueError("寄存器数值异常")
         profile=cycle.read("S1/S4 状态",track.read_status,self.s) if self.selector else {}
-        return dict(pc_time="SIM" if simulated else stamp,t_s=ts,x_time_s=tx,x_pc_time=xstamp,read_ms=(self.clock()-start)*1000,
+        return dict(pc_time=stamp,t_s=ts,x_time_s=tx,x_pc_time=xstamp,read_ms=(self.clock()-start)*1000,
                     d506_time_s=cycle.received['D506']-self.zero,D506_late=late_hz,
                     d506_late_time_s=cycle.received['D502–D513']-self.zero,
-                    position_request_s=ts if simulated else start-self.zero,
+                    position_request_s=start-self.zero,
                     slow_read=cycle.slowest,slow_ms=cycle.ms,
                     **{f'D{i}':d[i] for i in FIELDS},
                     **{f'X{i}':v for i,v in enumerate(x)},
@@ -314,8 +324,10 @@ def speed_guard(r,task=None):
         if task and key==('D504' if task.ring else 'D502') and r[key]==task.hz:
             hz_check(r[key],task.k)
             continue
-        if key!='D506' and not 0<=r[key]<=TRIAL_HZ:
-            raise RuntimeError(f"{key}={r[key]} 超出分区调试频率 0–{TRIAL_HZ} Hz")
+        if key!='D506':
+            limit=task.original_zone_limit(key) if task else TRIAL_HZ
+            if not 0<=r[key]<=limit:
+                raise RuntimeError(f"{key}={r[key]} 超出分区频率范围 0–{limit} Hz")
         if key=='D506' and r['M21']:
             if task:hz_check(r[key],task.k)
             if abs(r[key])>(task.hz if task else TRIAL_HZ):
@@ -556,7 +568,7 @@ class Session:
         if a.ring and not a.zones:raise RuntimeError("环形任务缺少已确认的四区读数")
         r=self.preflight()
         self.old={k:r[k] for k in ((*ZONE_KEYS,'M500') if a.ring else ('D502','M500'))}
-        if a.map_zones and not self.save_original and p.clock is time.monotonic:
+        if a.map_zones and not self.save_original:
             raise RuntimeError("缺少四区写前备份，禁止启动")
         if self.save_original:self.save_original(self.old)
         desired={'D502':a.hz,'M500':int(a.sign<0)}

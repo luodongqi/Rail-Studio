@@ -1,4 +1,4 @@
-"""Desktop entry. Running without arguments always defaults to simulation."""
+"""Classic desktop for PLC checks, control, monitoring and motion calculations."""
 import json
 import zipfile
 import shutil
@@ -8,23 +8,21 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from queue import SimpleQueue, Queue, Full
 from threading import Thread,Event
 import tkinter as tk
 from tkinter import ttk,messagebox
-from rail_studio.experiment import record, demo, live, enrich
+from rail_studio.experiment import record, live, enrich
 from rail_studio.settings_panel import Settings
-from rail_studio.original_control import Session,Task,connect,PERIOD,ZONE_ADDRS
-from rail_studio.es3_sim import Simulator
-from rail_studio.track_sim import TrackSim
+from rail_studio.original_control import Session,Task,connect,PERIOD
 from rail_studio.curve_trace import CurveTrace
 from rail_studio.calibration import Store, NOMINAL, write_json
 from rail_studio.plc_link import LinkError, SlowRead
 from rail_studio.limits import MAX_SEGMENT_MM, MAX_MM_S
 
 ROOT=Path(__file__).resolve().parents[1]/'runs'
-MODES={'离线模拟':'simulation','现场只读预检':'check','现场单段运动':'control','离线梯形规划':'profile','现场实时监测':'monitor'}
+MODES={'现场只读预检':'check','现场单段运动':'control','离线梯形规划':'profile','现场实时监测':'monitor'}
 
 
 @contextmanager
@@ -41,7 +39,7 @@ def single_writer(root):
             msvcrt.locking(lock.fileno(),msvcrt.LK_UNLCK,1)
 
 
-def trial(mode,task,stop,notify,root=ROOT,pace=1):
+def trial(mode,task,stop,notify,root=ROOT):
     if mode=='monitor':
         folders=[]
         def stream():
@@ -56,22 +54,12 @@ def trial(mode,task,stop,notify,root=ROOT,pace=1):
         except Exception as exc:
             return folders[0] if folders else None,dict(mode=mode,error='监测中断：'+str(exc),
                                                         link_error=exc.kind if isinstance(exc,LinkError) else '')
-    if mode=='profile':
-        info=f'离线梯形规划 · {task.distance:.3f} mm / {task.duration:g} s · 峰速 {task.peak:.3f} mm/s · 合成反馈延迟 40 ms'
-        def samples():
-            for row in demo(task,PERIOD):
-                if stop.is_set():raise RuntimeError("规划已取消")
-                row.update(phase='规划',D502=0,M500=int(task.distance<0),SM460=row['M21'])
-                notify(row.copy())
-                yield row
-        folder=record(samples(),'demo',task.k,PERIOD,info,root)
-        return folder,dict(error='',mode=mode,summary=info)
-    if mode in ('control','check'):
-        with single_writer(root):
-            if mode=='check':
-                return _check(task,stop,notify,root)
-            return _trial(mode,task,stop,notify,root,pace)
-    return _trial(mode,task,stop,notify,root,pace)
+    if mode not in ('control','check'):
+        raise ValueError(mode)
+    with single_writer(root):
+        if mode=='check':
+            return _check(task,stop,notify,root)
+        return _control(task,stop,notify,root)
 
 
 def _check(task,stop,notify,root):
@@ -127,9 +115,8 @@ def _check(task,stop,notify,root):
 
 class RingLog:
     """Stream long runs to disk without blocking the PLC thread on file I/O."""
-    def __init__(self,mode,task,stop,notify,root,info):
+    def __init__(self,task,stop,notify,root,info):
         self.stop,self.notify=stop,notify
-        self.simulated=mode=='simulation'
         self.samples=Queue(maxsize=4096)
         self.ready=Event()
         self.error=None
@@ -152,7 +139,7 @@ class RingLog:
                 yield item
         def writer():
             try:
-                self.folder=record(stream(),mode,task.k,PERIOD,info,root,plot_limit=6000,summary=lambda:self.summary)
+                self.folder=record(stream(),'control',task.k,PERIOD,info,root,plot_limit=6000,summary=lambda:self.summary)
             except Exception as exc:
                 self.error=exc
                 self.stop.set()
@@ -165,16 +152,12 @@ class RingLog:
 
     def push(self,row):
         self.notify(row.copy())
-        # Simulation may advance hundreds of times faster than wall time.
-        # Only its producer can wait for the writer; PLC reads must never wait.
-        while not self.error:
-            try:
-                self.samples.put(row,timeout=.1 if self.simulated else 0)
-                return
-            except Full:
-                if not self.simulated:
-                    self.error=RuntimeError("采样写入积压，记录不完整")
-                    self.stop.set()
+        if self.error:return
+        try:
+            self.samples.put_nowait(row)
+        except Full:
+            self.error=RuntimeError("采样写入积压，记录不完整")
+            self.stop.set()
 
     def finish(self,commands):
         # A retry after an unacknowledged stop cannot establish the original timing.
@@ -207,20 +190,8 @@ def speed_summary(result):
     return text
 
 
-def _trial(mode,task,stop,notify,root,pace):
-    if mode not in ('control','simulation'):raise ValueError(mode)
-    if mode=='simulation':
-        sim=Simulator(rate=pace)
-        if task.ring:
-            sim.ring=True
-            if task.uses_selector:sim.selector=TrackSim()
-            sim.map_zones=task.map_zones
-            low=min(task.hz,1050)
-            task=replace(task,zones=task.zones or (low,low,low,low))
-            sim.d.update(zip(ZONE_ADDRS,task.zones))
-        device=sim.plc()
-    else:
-        device=connect()
+def _control(task,stop,notify,root):
+    device=connect()
     backup=None
     def save(old):
         nonlocal backup
@@ -242,11 +213,11 @@ def _trial(mode,task,stop,notify,root,pace):
         else:
             info=f"环形 · {target}停车 · 弯后设定 {task.sign*task.hz} Hz · 原分区 {task.zones} Hz · 本次分区 {task.running_zones if task.zones else '未确认'} Hz"
     log=None
-    session=Session(device,task,stop,notify,save if mode=='control' else None)
+    session=Session(device,task,stop,notify,save)
     error=link_error=''
     try:
         if task.ring:
-            log=RingLog(mode,task,stop,notify,root,info)
+            log=RingLog(task,stop,notify,root,info)
             session.notify=log.push
         session.run()
     except Exception as exc:
@@ -259,14 +230,14 @@ def _trial(mode,task,stop,notify,root,pace):
                 error+='。已回读确认四区与方向恢复。'
             elif session.changed or session.mapping_uncertain:
                 error+=f'。未确认恢复，请保持停机，核对 D502、D504、D510、D512、M500 和 {backup}。'
-        elif mode=='control' and task.uses_selector and (session.changed or session.selector.armed):
+        elif task.uses_selector and (session.changed or session.selector.armed):
             error+='。请确认现场停机，核对双速任务和方向，不自动重发。'
-        elif mode=='control' and task.project_run and session.changed:
+        elif task.project_run and session.changed:
             error+='。先确认停机，核对 '+('D504/M500' if task.ring else 'D502/M500')+' 是否已恢复，勿直接重启。'
         notify({'issue':error})
     finally:
         try:
-            if mode!='simulation':device.s.close()
+            device.s.close()
             if log and log.error:error+=f' 记录不完整 · {log.error}'
             if error:info+=' · 中断 '+error
             if session.result:
@@ -277,8 +248,8 @@ def _trial(mode,task,stop,notify,root,pace):
                 log.summary=info
                 folder=log.finish(session.log)
                 if not folder:error+=f' 记录保存失败 · {log.error}'
-    if not log:folder=record(iter(session.rows),mode,task.k,PERIOD,info,root)
-    detail=dict(mode=mode,task=asdict(task),original=session.old,commands=session.log,
+    if not log:folder=record(iter(session.rows),'control',task.k,PERIOD,info,root)
+    detail=dict(mode='control',task=asdict(task),original=session.old,commands=session.log,
                 stop_confirmed=session.stopped,error=error,link_error=link_error,result=session.result)
     if task.ring:
         detail['d504_restored']=session.d504_restored
@@ -364,18 +335,24 @@ class Window:
         self.poll_id=root.after(40,self.poll)
 
     def change(self,*args):
-        i=self.mode.current()
+        mode=MODES[self.mode.get()]
         self.form.frame.pack_forget()
         self.monitor_config.pack_forget()
-        chosen=self.monitor_config if i==4 else self.form.frame
+        chosen=self.monitor_config if mode=='monitor' else self.form.frame
         chosen.pack(before=self.controls,fill='x',padx=16,pady=(8,0))
-        self.halt.config(text='停止记录' if i==4 else '请求停止')
-        self.form.profile=i==3
+        self.halt.config(text='停止记录' if mode=='monitor' else '请求停止')
+        self.form.profile=mode=='profile'
         self.form.refresh()
-        self.note.config(text=['离线模拟 · 不连接设备 · 使用现场调试范围','只读预检 · 192.168.1.5 站号 1 · 不写任何寄存器','实机运动 · 必须有人值守 · 断线可能持续运行 · 软件停止不能代替现场急停','离线梯形规划 · 速度输入为平均值，另检查峰速 · 不连接 PLC','只读监测 · 192.168.1.5 · 停止记录不会停止电机'][i])
-        self.go.config(text=['运行模拟','检查现场','确认运动…','生成曲线','开始监测'][i])
+        note,action={
+            'check':('只读预检 · 192.168.1.5 站号 1 · 不写任何寄存器','检查现场'),
+            'control':('实机运动 · 必须有人值守 · 断线可能持续运动 · 软件停止不能代替现场急停','确认运动…'),
+            'profile':('离线梯形规划 · 速度输入为平均值，另检查峰速 · 不连接 PLC','计算参数'),
+            'monitor':('只读监测 · 192.168.1.5 · 停止记录不会停止电机','开始监测'),
+        }[mode]
+        self.note.config(text=note)
+        self.go.config(text=action)
         self.msg.config(text='灰色数值自动计算。手填系数仅本次有效，校准向导和历史记录请使用 Qt 版。')
-        if i==4:self.msg.config(text='适用于触摸屏操作时观察。位置和路程为脉冲估算。')
+        if mode=='monitor':self.msg.config(text='适用于触摸屏操作时观察。位置和路程为脉冲估算。')
         self.reset_view()
 
     def reset_view(self):
@@ -410,6 +387,9 @@ class Window:
                 task=self.form.task() if mode!='check' else Task(100,5,self.active.k)
         except (ValueError,OverflowError) as exc:
             messagebox.showerror('参数无效',str(exc));return
+        if mode=='profile':
+            self.msg.config(text=task.summary(),fg='#124659')
+            return
         if mode=='control':
             if self.active.warning:
                 messagebox.showwarning('请确认校准配置',self.active.warning);return
@@ -447,7 +427,7 @@ class Window:
 
     def cancel(self):
         self.stop.set()
-        if self.mode.current()==4:
+        if MODES[self.mode.get()]=='monitor':
             self.msg.config(text='正在保存记录，不向电机发出停止指令。')
             return
         self.msg.config(text='已请求停止，等待确认。若实机未停请立即现场处置。')
@@ -478,8 +458,6 @@ class Window:
                     if info.get('commands') and not info.get('stop_confirmed'):text+='  请现场确认停机及参数。'
                 elif info['mode']=='monitor':
                     text='只读监测结束 · 已自动保存，可导出带时间戳的 CSV 或整套 ZIP' if self.folder else '未收到采样数据'
-                elif info['mode']=='profile':
-                    text=info['summary']
                 elif info['mode']=='check':
                     self.checked=info['checked_at']
                     text='只读预检通过。未测试写入或停车能力。'

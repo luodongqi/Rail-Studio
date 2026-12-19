@@ -3,11 +3,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from rail_studio.calibration import CONTROL, WATCH, DEMO
+from rail_studio.calibration import CONTROL, WATCH
 from rail_studio.console_rail import ROOT, trial, single_writer
-from rail_studio.es3_sim import Simulator
 from rail_studio.limits import TRIAL_HZ
-from rail_studio.original_control import PERIOD, STABLE_SAMPLES, Session, connect, idle, interlocks, stable_count
+from rail_studio.original_control import PERIOD, STABLE_SAMPLES, connect, idle, interlocks, stable_count
 from rail_studio.plc_link import READ_LIMIT_MS, delay_reason
 
 
@@ -105,8 +104,6 @@ def observe(plc, sign, stop, notify):
 
 
 def capture(source, task, sign, stop, notify, root=ROOT):
-    if source in (DEMO, CONTROL):
-        task.check_calibration()
     if source == WATCH:
         with single_writer(Path(root)):
             plc = connect()
@@ -114,11 +111,8 @@ def capture(source, task, sign, stop, notify, root=ROOT):
                 return observe(plc, sign, stop, notify)
             finally:
                 plc.s.close()
-    if source == DEMO:
-        session = Session(Simulator().plc(), task, stop)
-        session.run()
-        rows, run = session.rows, uuid4().hex
-    elif source == CONTROL:
+    if source == CONTROL:
+        task.check_calibration()
         rows = []
         def collect(row):
             if "D100" in row:

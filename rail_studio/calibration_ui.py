@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from rail_studio.calibration import NOMINAL, DEMO, MANUAL, WATCH, CONTROL, Sample, Result
+from rail_studio.calibration import NOMINAL, MANUAL, WATCH, CONTROL, Sample, Result
 from rail_studio.calibration_capture import Counts, capture
 from rail_studio.console_rail import trial
 from rail_studio.original_control import Task
@@ -296,7 +296,7 @@ class CalibrationDialog(QDialog):
         form = QVBoxLayout(self.form)
         form.setContentsMargins(0, 0, 0, 0)
         form.setSpacing(8)
-        self.source = combo((CONTROL, WATCH, MANUAL, DEMO))
+        self.source = combo((CONTROL, WATCH, MANUAL))
         self.direction = combo(["正向  →", "←  反向"])
         self.axis = combo(["正向时读数增大", "正向时读数减小"])
         self.geometry_box = field("测距方向", self.axis)
@@ -386,8 +386,7 @@ class CalibrationDialog(QDialog):
 
     def change_source(self):
         self.checked = None
-        self.message("选择演练可完整试走流程，模拟结果不会写入设备配置。" if self.mode == DEMO else
-                     "直线段可沿运动方向固定测距仪。弯道请读取沿轨刻度，弦长不能直接用作弧长。")
+        self.message("直线段可沿运动方向固定测距仪。弯道请读取沿轨刻度，弦长不能直接用作弧长。")
         self.reset_entry()
 
     def reset_entry(self):
@@ -457,7 +456,7 @@ class CalibrationDialog(QDialog):
                 hint += "  请填写完整数字。"
         self.read_hint.setText(hint)
         try:
-            if self.mode in (DEMO, CONTROL):
+            if self.mode == CONTROL:
                 task = self.task()
                 self.plan.setText(f"{task.seconds:.3g} s   ·   {task.hz} Hz\n计划 {task.sign*task.target:+d} 脉冲")
             elif self.stage:
@@ -469,7 +468,7 @@ class CalibrationDialog(QDialog):
         mode, stage = self.mode, self.stage
         pending = self.pending is not None
         running = bool(self.busy)
-        auto = mode in (DEMO, CONTROL)
+        auto = mode == CONTROL
         for i, w in enumerate(self.steps):
             color, bg = ("#fff", "#245fe1") if i == stage else (
                 ("#007970", "#dcf5ef") if i < stage else ("#657790", "#e6ecf4"))
@@ -477,7 +476,6 @@ class CalibrationDialog(QDialog):
         self.form.setVisible(stage < 2)
         self.form.setEnabled(not running)
         self.source.setEnabled(not self.samples and not pending)
-        self.geometry_box.setVisible(mode != DEMO)
         self.tolerance_box.setVisible(stage == 1)
         self.tol.setEnabled(not pending and not any(s.target_mm is not None for s in self.samples))
         self.motion.setVisible(auto or stage == 1)
@@ -486,8 +484,6 @@ class CalibrationDialog(QDialog):
         self.axis.setEnabled(not pending)
         self.speed_box.setVisible(auto)
         self.lead_box.setVisible(auto)
-        self.readings.setVisible(mode != DEMO)
-        self.read_hint.setVisible(mode != DEMO)
         self.unit.setEnabled(not pending)
         self.first.setReadOnly(pending)
         self.last.setEnabled(pending or mode == MANUAL)
@@ -498,7 +494,6 @@ class CalibrationDialog(QDialog):
             ("已核对方向与沿轨位移，所填区间内计数连续且无清零、溢出。" if mode == MANUAL else
              "已确认现场停稳，起止读数对应本段运动，计数有效。"))
         self.help.setText({
-            DEMO: "仅使用内存模拟器，假设真实系数为 52.75 pulse/mm。可修改距离、方向并多次模拟，观察拟合结果。",
             MANUAL: "录入实测起止读数与有符号 D100。自动启动清零时，有效起始脉冲填 0。每行对应一段独立运动。",
             WATCH: "仅采集，不发运动指令。填起点读数并开始采集，等提示起点已锁定后用触摸屏运行一段，停稳后填终点。",
             CONTROL: "低速校准限 1,000 mm、50 mm/s。先填起点并只读预检。确认运动后将写入 PLC。断线可能持续运动，须能独立停车。",
@@ -506,7 +501,7 @@ class CalibrationDialog(QDialog):
         self.check.setVisible(mode == CONTROL and not pending)
         self.acquire.setVisible(mode != MANUAL and not pending)
         self.acquire.setEnabled(mode != CONTROL or self.prechecked())
-        self.acquire.setText({DEMO:"模拟并添加", WATCH:"开始只读采集", CONTROL:"确认实机运动"}.get(mode, ""))
+        self.acquire.setText({WATCH:"开始只读采集", CONTROL:"确认实机运动"}.get(mode, ""))
         self.acquire.setStyleSheet("QPushButton:enabled {background:#a53030;color:white}" if mode == CONTROL else
                                    "background:#245fe1;color:white")
         self.update_check()
@@ -522,8 +517,7 @@ class CalibrationDialog(QDialog):
         self.undo.setEnabled(bool(self.samples) and (not stage or self.samples[-1].target_mm is not None)
                              and not running and not pending)
         self.back.setEnabled(not pending and not running)
-        self.next.setText(("进入独立验证", "复核结果",
-                           "完成演练" if mode == DEMO else "保存并应用")[stage])
+        self.next.setText(("进入独立验证", "复核结果", "保存并应用")[stage])
         self.next.setEnabled(False)
         valid = True
         try:
@@ -541,9 +535,8 @@ class CalibrationDialog(QDialog):
             r = self.result
             self.next.setEnabled(valid and not running and not pending and (not stage or r.passed))
             if stage == 2:
-                note = "演练结束后原配置保持不变。" if mode == DEMO else "保存后即刻应用，重启自动加载。"
                 self.review.setText(f"{mode}   ·   {fmt(self.current)} → {fmt(r.k)} pulse/mm"
-                                    f"   ·   变化 {(r.k/self.current-1)*100:+.3f}%\n{note}")
+                                    f"   ·   变化 {(r.k/self.current-1)*100:+.3f}%\n保存后即刻应用，重启自动加载。")
         self.preview()
 
     def remember(self, s):
@@ -552,7 +545,7 @@ class CalibrationDialog(QDialog):
         self.samples = items
         self.reset_entry()
         self.message(f"已加入第 {len(items)} 段   ·   D100 {s.start} → {s.end}   ·   "
-                     f"{'模拟' if self.mode == DEMO else '实测'}位移 {s.mm:+.3f} mm"
+                     f"实测位移 {s.mm:+.3f} mm"
                      + ("   ·   验收超差，请核对数据或重新标定" if self.stage and not result.passed else ""),
                      self.stage and not result.passed)
 
@@ -612,8 +605,6 @@ class CalibrationDialog(QDialog):
             self.reset_entry()
             self.message("请另做一次运动。可更改距离或方向，验收数据不参与拟合。"
                          if self.stage == 1 else "请核对拟合结果及各段偏差。")
-        elif self.mode == DEMO:
-            self.reject()
         else:
             r = self.result
             warning = "\n请先检查上方一致性提示。" if r.warnings else ""
@@ -642,7 +633,7 @@ class CalibrationDialog(QDialog):
             if self.stage:
                 self.target()
                 Result(self.samples, float(self.tol.text()))
-            if mode in (CONTROL, DEMO):
+            if mode == CONTROL:
                 task = self.task()
             if mode in (WATCH, CONTROL):
                 if not self.first.text().strip():
@@ -698,8 +689,7 @@ class CalibrationDialog(QDialog):
                 if "issue" in item:
                     self.message(item["issue"]+"，请立即核实现场状态。", True)
                 else:
-                    if self.busy != DEMO:
-                        self.last_read = item["pc_time"][11:19], item["read_ms"]
+                    self.last_read = item["pc_time"][11:19], item["read_ms"]
                     if not self.stop.is_set():
                         self.message(f"{item['phase']}    ·    D100  {item['D100']:+d} pulse    ·    {item['read_ms']:.1f} ms / 轮"
                                      + ("    ·    取消采集不会停止电机" if self.busy == WATCH else ""))
@@ -707,8 +697,7 @@ class CalibrationDialog(QDialog):
             value, error = item
             self.timer.stop()
             job, self.busy = self.busy, None
-            if job != DEMO:
-                self.site_error = bool(error)
+            self.site_error = bool(error)
             self.render()
             if error or self.stop.is_set():
                 if job in (WATCH, CONTROL):
@@ -719,14 +708,6 @@ class CalibrationDialog(QDialog):
                 self.checked = value
                 self.message("只读预检通过，2 分钟内可确认一次实机运动。")
                 self.update_check()
-            elif job == DEMO:
-                counts = value
-                try:
-                    self.remember(Sample(DEMO, counts.start, counts.end, 1000.,
-                        1000. + round((counts.end-counts.start)/52.75, 3),
-                        self.target() if self.stage else None, counts.before_reset, counts.run))
-                except (ValueError, OverflowError) as exc:
-                    self.invalid(exc)
             else:
                 self.pending = counts = value
                 self.start.setText(str(counts.start))
@@ -748,7 +729,7 @@ class CalibrationDialog(QDialog):
         if self.busy:
             self.cancel()
             return
-        if (self.samples or self.pending) and self.mode != DEMO:
+        if self.samples or self.pending:
             if not confirm(self, "放弃校准", "关闭后本次未保存的校准数据将丢失。确定关闭？"):
                 return
         super().reject()

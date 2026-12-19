@@ -56,7 +56,7 @@ class Dashboard:
         r=self.rows[-1]
         for v,key in zip(self.values,('path_mm','segment_mm','position_mm','D1200','auto_cmd')):
             v.configure(text='—' if r[key] is None else f'{r[key]:,.2f}')
-        stamp=r['pc_time'].replace('T',' ') if r['pc_time']!='SIM' else '模拟时钟'
+        stamp=r['pc_time'].replace('T',' ')
         self.stamp.config(text=f"{r.get('phase','监测')}  ·  {stamp}   |   {r['t_s']:.3f} s    #{r['sample_id']}    {r['read_ms']:.1f} ms/轮")
         bits='  '.join(f"X{i}={r[f'X{i}']}" for i in range(7))
         other=f"   D502 {r['D502']}   反转 {r['M500']}   轴忙 {r['SM460']}" if 'D502' in r else ''

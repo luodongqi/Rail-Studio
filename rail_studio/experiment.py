@@ -1,16 +1,15 @@
-"""环轨实验记录。record 只读，demo 为离线运动，均生成 CSV 和本地 HTML。"""
+"""记录 PLC 实测数据并生成 CSV 和本地 HTML。"""
 import argparse
 from html import escape
 import csv
 import json
 import math
-import socket
 import struct
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from rail_studio.rail import plan, snapshot, receive
-from rail_studio.calibration import NOMINAL, Store
+from rail_studio.calibration import Store
 from rail_studio.plc_link import ReadCycle, open_socket
 
 SENSORS = ["原点", "伺服报警", "急停", "A 变速", "B 变速", "正向减速", "正向加速"]
@@ -63,33 +62,9 @@ class Move:
         self.distance,self.peak,self.accel,self.pulses = plan(distance,seconds,ramp,vmax,amax,k)
         self.duration,self.ramp,self.k = seconds,ramp,k
 
-    def at(self,t):
-        r,T,v = self.ramp,self.duration,self.peak
-        if t <= 0:
-            return 0.,0.
-        if t >= T:
-            return self.distance,0.
-        if t < r:
-            return v*t*t/(2*r),v*t/r
-        if t <= T-r:
-            return v*(t-r/2),v
-        return self.distance-v*(T-t)**2/(2*r),v*(T-t)/r
-
-
-def demo(move,period):
-    T = move.duration
-    for j in range(math.ceil((T+1)/period)+1):
-        t = j*period
-        u = t-.5
-        p,v = move.at(u)
-        _,fb = move.at(u-.04)
-        active = int(0<=u<T)
-        progress = p/move.distance
-        x = [int(progress<.01),0,0]+[int(a<=progress<a+.04) for a in (.2,.45,.65,.85)]
-        yield dict(pc_time="SIM",t_s=t,x_time_s=t,read_ms=0,D100=round(p*move.k),
-                   D506=round(v*move.k),D1000=round(fb/2.4765),D1002=fb/2.4765,
-                   D1200=fb,D2000=abs(fb),D2002=v,D0=4 if active else 3,D200=0,
-                   D202=10*active,M20=1,M21=active,**{f"X{i}":a for i,a in enumerate(x)})
+    def summary(self):
+        return (f'加速 {self.ramp:g} s  ·  匀速 {self.duration-2*self.ramp:g} s  ·  减速 {self.ramp:g} s'
+                f'  ·  峰速 {abs(self.peak):.5g} mm/s  ·  加速度 {self.accel:.5g} mm/s²  ·  {self.pulses:+,} 脉冲')
 
 
 def enrich(r,prev,k,period):
@@ -111,15 +86,10 @@ def enrich(r,prev,k,period):
     if gap:
         segment+=1
     delta = pulse-prev["D100"] if prev and not gap else None
-    stamp=r.get('pc_time','SIM')
-    sim=stamp=='SIM'
-    if not sim:
-        pc=datetime.fromisoformat(stamp)
-        if pc.tzinfo is None:raise ValueError("采样时钟缺少时区")
-        if not r.get('x_pc_time'):
-            r['x_pc_time']=(pc+timedelta(seconds=r['x_time_s']-r['t_s'])).isoformat(timespec='milliseconds')
-    else:
-        r['x_pc_time']='SIM'
+    pc=datetime.fromisoformat(r['pc_time'])
+    if pc.tzinfo is None:raise ValueError("采样时钟缺少时区")
+    if not r.get('x_pc_time'):
+        r['x_pc_time']=(pc+timedelta(seconds=r['x_time_s']-r['t_s'])).isoformat(timespec='milliseconds')
     # The installed automatic POU resets SR460. D100 can lag D202 by one scan.
     initial=0
     await_zero=False
@@ -132,8 +102,8 @@ def enrich(r,prev,k,period):
     path=(prev['path_pulses'] if prev else 0)+abs(increment)
     offset=(prev['segment_pulses'] if prev and not gap else 0)+increment
     r.update(sample_id=prev['sample_id']+1 if prev else 1,
-             unix_ms=None if sim else round(pc.timestamp()*1000),
-             x_unix_ms=None if sim else round(datetime.fromisoformat(r['x_pc_time']).timestamp()*1000),
+             unix_ms=round(pc.timestamp()*1000),
+             x_unix_ms=round(datetime.fromisoformat(r['x_pc_time']).timestamp()*1000),
              elapsed_ms=round(r['t_s']*1000,3),interval_ms=round(dt*1000,3) if prev else None,
              initial_pulses=initial,await_zero=await_zero,
              path_pulses=path,path_mm=path/k,segment_pulses=offset,segment_mm=offset/k)
@@ -146,7 +116,7 @@ def enrich(r,prev,k,period):
 
 def report(folder,rows,meta):
     payload=json.dumps(rows,ensure_ascii=False,allow_nan=False)
-    title = {"replay":"历史实测 · 离线回放","demo":"离线模拟 · 非实测","simulation":"闭环逻辑模拟 · 非实测",
+    title = {"replay":"历史实测 · 离线回放",
              "control":"PLC 原程序 · 运动试验","check":"PLC 只读预检"}.get(meta["mode"],"PLC 实机只读")
     template=Path(__file__).with_name("report.html").read_text(encoding="utf-8-sig")
     html=template.replace("@TITLE@",title).replace("@INFO@",escape(meta["info"])).replace("@ROWS@",payload)
@@ -189,7 +159,7 @@ def record(source,mode,k,period,info,root=Path("runs"),on_sample=None,on_folder=
                 if on_sample:on_sample(r.copy())
                 if mode=="record" and (not old or int(old["t_s"])!=int(r["t_s"])):
                     print(f'{r["t_s"]:.2f}s  D100={r["D100"]}  D1200={r["D1200"]:.2f}  X2={r["X2"]}  M21={r["M21"]}',flush=True)
-        meta["status"]="记录完成" if mode in ("control","simulation","check") else "完成"
+        meta["status"]="记录完成" if mode in ("control","check") else "完成"
     except KeyboardInterrupt:
         meta["status"]="用户停止记录"
     except Exception as exc:
@@ -205,7 +175,7 @@ def record(source,mode,k,period,info,root=Path("runs"),on_sample=None,on_folder=
         if rows:
             meta.update(first_sample=rows[0]["pc_time"],last_sample=rows[-1]["pc_time"],
                         path_mm=rows[-1]["path_mm"],segments=rows[-1]["segment"]+1,
-                        clock="simulation" if rows[0]["pc_time"]=="SIM" else "PC receive time")
+                        clock="PC receive time")
         (folder/"meta.json").write_text(json.dumps(meta,ensure_ascii=False,indent=2),encoding="utf-8")
         if rows:
             meta["info"]+=f' · {len(rows)} 点 · {meta["status"]}'
@@ -215,8 +185,8 @@ def record(source,mode,k,period,info,root=Path("runs"),on_sample=None,on_folder=
 
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
-    parser.add_argument("mode",choices=["record","demo"])
-    for name,value in dict(seconds=10.,distance=1000.,ramp=1.,vmax=200.,amax=200.,ppm=None,hz=20.).items():
+    parser.add_argument("mode",choices=["record"])
+    for name,value in dict(seconds=10.,ppm=None,hz=20.).items():
         parser.add_argument("--"+name,type=float,default=value)
     parser.add_argument("--open",action="store_true")
     a=parser.parse_args()
@@ -228,13 +198,8 @@ if __name__=="__main__":
         parser.error("时长 (0,3600] s，频率 1~20 Hz，标定系数须有效")
     period=1/a.hz
     info=f'{k:.6f} pulse/mm（{active.label if a.ppm is None else "命令行指定"}）'
-    if a.mode=="demo":
-        move=Move(a.distance,a.seconds,a.ramp,a.vmax,a.amax,k)
-        info+=f" · 目标 {a.distance:g} mm / {a.seconds:g} s · 单侧加减速 {a.ramp:g} s"
-        source=demo(move,period)
-    else:
-        info+=" · 录制时长 "+str(a.seconds)+" s"
-        source=live(a.seconds,period)
+    info+=" · 录制时长 "+str(a.seconds)+" s"
+    source=live(a.seconds,period)
     folder=record(source,a.mode,k,period,info)
     if a.open:
         import webbrowser

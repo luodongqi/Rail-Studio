@@ -13,11 +13,10 @@ from uuid import uuid4
 from rail_studio.calibrate import evaluate
 from rail_studio.limits import MIN_K, MAX_K, NOMINAL
 
-DEMO = "离线演练"
 MANUAL = "手动录入"
 WATCH = "现场只读"
 CONTROL = "现场单段"
-SOURCES = (DEMO, MANUAL, WATCH, CONTROL)
+SOURCES = (MANUAL, WATCH, CONTROL)
 
 
 def number(value):
@@ -185,7 +184,7 @@ class Store:
                 raise ValueError("记录版本或编号不匹配")
             date = datetime.fromisoformat(data["date"])
             result = Result([Sample(**s) for s in data["samples"]], data["tolerance"])
-            if (result.source == DEMO or not result.passed or
+            if (not result.passed or
                     not math.isclose(check_k(data["k"]), result.k, rel_tol=1e-12)):
                 raise ValueError("校准值无法通过复算")
             return Active(result.k, key, date.strftime("%Y-%m-%d %H:%M:%S")), result
@@ -211,7 +210,7 @@ class Store:
         return active
 
     def save(self, result):
-        if result.source == DEMO or not result.passed:
+        if not result.passed:
             raise ValueError("只可应用验收通过的实测数据")
         now = datetime.now().astimezone()
         key = now.strftime("%Y%m%d_%H%M%S_") + uuid4().hex[:12]

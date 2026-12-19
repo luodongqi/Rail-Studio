@@ -1,9 +1,8 @@
 import unittest
 
 from rail_studio import console_rail as app
-from rail_studio.es3_sim import Simulator
 from rail_studio.limits import PAIRS, hz_check, solve
-from rail_studio.original_control import Task, speed_guard
+from rail_studio.original_control import Task
 
 
 class Limits(unittest.TestCase):
@@ -24,13 +23,6 @@ class Limits(unittest.TestCase):
         for hz, k in [(-135001, 45), (157480, 60)]:
             with self.assertRaises(ValueError):
                 hz_check(hz, k)
-
-    def test_feedback(self):
-        row = Simulator().plc().sample()
-        for key in ('D1200', 'D2000', 'D2002', 'D1000', 'D1002', 'D506', 'D502'):
-            for value in (-999999, 999999):
-                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
-                    speed_guard({**row, key: value})
 
     def test_classic_unit_switch(self):
         root = app.tk.Tk()

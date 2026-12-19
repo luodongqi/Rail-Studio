@@ -2,9 +2,7 @@
 import struct
 import time
 import secrets
-import math
 from rail_studio.rail import read_words, receive
-from rail_studio.experiment import Move, record
 from rail_studio.limits import speed_check
 
 MAGIC = b"RAIL"
@@ -26,7 +24,7 @@ def words(n):
 
 def write_packet(sock,addr,values):
     if hasattr(sock,'fileno'):
-        raise RuntimeError("旧协议已停用，仅供内存测试")
+        raise RuntimeError("旧协议已停用，禁止写入现场设备")
     if (addr,len(values)) not in ((3020,9),(3030,3)):
         raise ValueError("命令区范围错误")
     n=len(values)

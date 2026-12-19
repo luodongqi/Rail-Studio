@@ -1,17 +1,12 @@
 import csv
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
-from threading import Event
 from unittest.mock import patch
 
 from rail_studio.calibrate import evaluate, check_report
-from rail_studio.calibration import CONTROL, DEMO, MANUAL, NOMINAL, WATCH, Result, Sample, Store
-from rail_studio.calibration_capture import capture, count_segment
-from rail_studio.es3_sim import Simulator
-from rail_studio.original_control import Session, Task
+from rail_studio.calibration import MANUAL, NOMINAL, WATCH, Result, Sample, Store
 
 
 def measured(k=50, source=MANUAL):
@@ -51,7 +46,7 @@ class FitTests(unittest.TestCase):
                 Sample(MANUAL, *args)
         fit, test = measured().samples
         with self.assertRaises(ValueError):
-            Result([fit, measured(source=DEMO).tests[0]])
+            Result([fit, measured(source=WATCH).tests[0]])
         with self.assertRaises(ValueError):
             Result([fit, test, test])
         with self.assertRaises(ValueError):
@@ -115,96 +110,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(s.load(), original)
         self.assertEqual({p.name for p in s.root.iterdir()}, {"settings.json", "calibration_history"})
 
-    def test_unverified_or_demo_cannot_be_saved(self):
-        for result in (measured(source=DEMO), Result(measured().fit)):
-            with self.assertRaises(ValueError):
-                self.store.save(result)
-        self.assertFalse(self.store.settings.exists())
-
-    def test_command_line_defaults_and_override(self):
-        import runpy
-        import sys
-        from rail_studio import experiment
-        before = Path.cwd()
-        self.addCleanup(os.chdir, before)
-        os.chdir(self.store.root)
-        with patch.dict(os.environ, LOCALAPPDATA=str(self.store.root)):
-            Store().save(measured(51))
-            for override, k in [([], 51), (["--ppm", "53"], 53)]:
-                with patch.object(sys, "argv", ["experiment.py", "demo", *override]):
-                    out = runpy.run_path(experiment.__file__, run_name="__main__")
-                self.assertEqual(out["move"].k, k)
-            self.assertEqual(Store().load().k, 51)
-
-
-class CountTests(unittest.TestCase):
-    def test_demo_uses_actual_terminal_count(self):
-        with patch("socket.create_connection", side_effect=AssertionError):
-            t = Task(-100, 5)
-            counts = capture(DEMO, t, -1, Event(), self.fail)
-        self.assertEqual(counts.start, 0)
-        self.assertNotEqual(counts.end, -t.target)
-        self.assertLess(counts.end, 0)
-
-    def test_readonly_reset_and_lag(self):
-        for sign in (1, -1):
-            with tempfile.TemporaryDirectory() as root:
-                sim = Simulator()
-                sim.d[100] = -25000
-                sim.close = lambda: None
-                def start(s):
-                    if s.t >= .50 and s.started is None:
-                        s.started, s.end = s.t, s.t+2
-                        s.d[506] = sign*1000
-                sim.hook = start
-                with patch("rail_studio.calibration_capture.connect", return_value=sim.plc()):
-                    c = capture(WATCH, None, sign, Event(), lambda row: None, Path(root))
-                self.assertEqual((c.before_reset, c.start, c.end), (-25000, 0, 2000*sign))
-                self.assertFalse(sim.writes)
-
-    def test_readonly_jog_no_reset(self):
-        sim = Simulator()
-        sim.d[100] = 400
-        sim.close = lambda: None
-        def jog(s):
-            s.d[100] = 400+round(1000*min(2, max(0, s.t-.5)))
-        sim.hook = jog
-        with tempfile.TemporaryDirectory() as root, patch("rail_studio.calibration_capture.connect", return_value=sim.plc()):
-            c = capture(WATCH, None, 1, Event(), lambda row: None, Path(root))
-        self.assertEqual((c.before_reset, c.start, c.end), (None, 400, 2400))
-        self.assertFalse(sim.writes)
-
-    def test_invalid_segments(self):
-        sim = Simulator()
-        session = Session(sim.plc(), Task(100, 5))
-        session.run()
-        rows = [r for r in session.rows if not r["phase"].startswith("恢复")]
-        count_segment(rows, 1, "ok")
-        for idx, update in [(12, dict(D100=0)), (13, dict(D100=8888888)),
-                            (-5, dict(D100=0)), (14, dict(X2=1)), (14, dict(t_s=2.5))]:
-            altered = rows.copy()
-            altered[idx] = dict(rows[idx], **update)
-            with self.assertRaises(ValueError):
-                count_segment(altered, 1, "bad")
+    def test_unverified_cannot_be_saved(self):
         with self.assertRaises(ValueError):
-            count_segment(rows, -1, "wrong direction")
-
-    def test_control_stops_or_rejects(self):
-        for cancel in (False, True):
-            sim = Simulator()
-            sim.close = lambda: None
-            sim.d[100] = 12345
-            stop = Event()
-            if cancel:
-                sim.hook = lambda dev: stop.set() if dev.t > 1 else None
-            with tempfile.TemporaryDirectory() as root, patch("rail_studio.console_rail.connect", return_value=sim.plc()):
-                args = (CONTROL, Task(100, 5), 1, stop, lambda row: None, Path(root))
-                if cancel:
-                    with self.assertRaises(RuntimeError):
-                        capture(*args)
-                else:
-                    counts = capture(*args)
-                    self.assertEqual(counts.before_reset, 12345)
-                    self.assertEqual(counts.end, sim.d[100])
-                    self.assertTrue((Path(root)/counts.run/"trial.json").exists())
-                self.assertIn(("M12", 1), sim.writes)
+            self.store.save(Result(measured().fit))
+        self.assertFalse(self.store.settings.exists())

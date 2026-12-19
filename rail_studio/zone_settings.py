@@ -13,10 +13,10 @@ from uuid import uuid4
 
 from rail_studio.calibration import check_k, write_json
 from rail_studio.console_rail import ROOT, single_writer
-from rail_studio.es3_sim import Simulator
 from rail_studio.limits import TRIAL_HZ, TRIAL_MM_S, NOMINAL, hz_check
+from rail_studio.plc_link import IP
 from rail_studio.original_control import (
-    IP, ZONE_ADDRS, check_feedback, check_stationary, connect,
+    ZONE_ADDRS, check_feedback, check_stationary, connect,
 )
 
 KEYS = tuple(f"D{addr}" for addr in ZONE_ADDRS)
@@ -74,14 +74,11 @@ class Backup:
 
 
 class Journal:
-    """A dated pre-write snapshot and a pointer to the last operation. Demo stays in memory."""
+    """A dated pre-write snapshot and a pointer to the last operation."""
     def __init__(self, folder):
         self.folder = folder
-        self.memory = None
 
     def load(self):
-        if self.folder is None:
-            return self.memory
         try:
             raw = (self.folder/"latest.json").read_bytes()
         except FileNotFoundError:
@@ -113,9 +110,6 @@ class Journal:
     def save(self, change, verified=False):
         b = change.backup
         saved = Backup(b.name, b.original, b.before, b.target, verified)
-        if self.folder is None:
-            self.memory = saved
-            return
         path = self.folder/b.name
         if not verified:
             write_json(path, dict(version=1, device=DEVICE, k=change.k, restore=change.restore,
@@ -184,24 +178,16 @@ def _stable(plc, position, reverse, expected, first=None):
 
 
 class ZoneSettings:
-    """One dialog, one source. Only apply() can write, after an explicit read."""
-    def __init__(self, k, *, live=False, root=ROOT):
+    """Only apply() can write, after an explicit read."""
+    def __init__(self, k, *, root=ROOT):
         self.k = check_k(k)
         self.root = Path(root)
-        self.live = live
-        self.journal = Journal(self.root/"zone_settings" if live else None)
-        self.sim = None
-        if not live:
-            self.sim = Simulator()
-            self.sim.d.update(dict.fromkeys((*ZONE_ADDRS, 506), ORIGINAL_MAX_HZ))
+        self.journal = Journal(self.root/"zone_settings")
         self.reading = None
         self._pending = None
 
     @contextmanager
     def _device(self):
-        if not self.live:
-            yield self.sim.plc()
-            return
         with single_writer(self.root):
             plc = connect()
             try:
@@ -209,7 +195,7 @@ class ZoneSettings:
             finally:
                 plc.s.close()
 
-    def read(self):
+    def read_device(self):
         self.reading = None
         self._pending = None
         with self._device() as plc:
