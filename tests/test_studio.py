@@ -41,6 +41,52 @@ class StudioTest(unittest.TestCase):
         self.assertFalse(w.report.isEnabled())
         self.assertFalse(w.go.isVisible())
 
+    def test_reopen_motion_form_without_position_or_permission(self):
+        w=self.w
+        w.route.setCurrentIndex(2)
+        w.strategy.setCurrentText(ui.MAPPED)
+        w.dirgroup.button(1).click()
+        w.time_unit.setCurrentText('分')
+        w.units[0].setCurrentText('m')
+        w.units[1].setCurrentText('m/s')
+        w.inputs[1].setText('2')
+        w.inputs[2].setText('0.1')
+        w.inputs[3].setText('50')
+        w.inputs[4].setText('0.08')
+        w.curve_speed.setText('20')
+        w.advanced.click()
+        w.plan.mark_at(w.plan.wall_rail().point(.52))
+        w.checked=time.monotonic()
+        w.close()
+
+        fresh=ui.Studio(w.store)
+        self.addCleanup(fresh.close)
+        self.assertEqual(fresh.task(),ui.Task(-12000,120,lead=.08,stop_by='time',
+                                              curve_speed=20,map_zones=True))
+        self.assertEqual((fresh.old_units,fresh.old_time),(('m','m/s'),'分'))
+        self.assertTrue(fresh.advanced.isChecked())
+        self.assertIsNone(fresh.plan.marker)
+        self.assertIsNone(fresh.checked)
+        self.assertFalse(fresh.go.isEnabled())
+        self.assertFalse(fresh.rows)
+        self.assertEqual(fresh.link_state,'尚未检查')
+
+    def test_planning_does_not_replace_last_control_inputs(self):
+        w=self.w
+        w.pair.setCurrentIndex(0)
+        w.inputs[0].setText('350')
+        w.inputs[1].setText('7')
+        w.refresh()
+        w.select('profile')
+        w.inputs[0].setText('700')
+        w.refresh()
+        w.close()
+
+        fresh=ui.Studio(w.store)
+        self.addCleanup(fresh.close)
+        self.assertEqual(fresh.pair.currentIndex(),0)
+        self.assertEqual(fresh.task(),ui.Task(350,7))
+
     def test_real_interlock(self):
         self.w.select('control')
         with patch.object(ui.QMessageBox,'warning',return_value=ui.QMessageBox.No) as dlg,patch.object(ui,'trial',side_effect=AssertionError):

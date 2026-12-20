@@ -1,14 +1,15 @@
 """Qt desktop frontend. Uses the existing task validator, session and recorder."""
+import json
 import sys
 import time
 import webbrowser
 from collections import deque
 from dataclasses import replace
-from math import atan2,ceil,cos,degrees,sin
+from math import atan2,ceil,cos,degrees,isfinite,pi,sin
 from pathlib import Path
 from queue import SimpleQueue
 from threading import Event,Thread
-from PySide6.QtCore import Qt,QTimer,QRectF,QPointF,QSize,QUrl,Signal
+from PySide6.QtCore import Qt,QTimer,QRectF,QPointF,QSize,QUrl,Signal,QSignalBlocker
 from PySide6.QtGui import QColor,QFont,QPainter,QPainterPath,QPen,QLinearGradient,QPixmap,QIcon,QDesktopServices
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication,QWidget,QLabel,QFrame,QPushButton,QVBoxLayout,
@@ -16,8 +17,8 @@ from PySide6.QtWidgets import (QApplication,QWidget,QLabel,QFrame,QPushButton,QV
 from rail_studio.console_rail import trial,export_files,ROOT,speed_summary
 from rail_studio.original_control import Task,PERIOD,ZONE_KEYS
 from rail_studio.experiment import Move,enrich,SENSORS
-from rail_studio.limits import PAIRS,DISTANCE,SPEED,TIME,MAX_SEGMENT_MM,MAX_MM_S,MIN_HZ,max_command_hz,solve
-from rail_studio.calibration import Store, NOMINAL, check_k
+from rail_studio.limits import PAIRS,DISTANCE,SPEED,TIME,MAX_SEGMENT_MM,MAX_MM_S,MAX_CURVE_MM_S,MIN_HZ,max_command_hz,solve
+from rail_studio.calibration import Store, NOMINAL, check_k, write_json
 from rail_studio.calibration_ui import CalibrationDialog, HistoryDialog, confirm
 from rail_studio.zone_ui import SpeedDialog
 from rail_studio.track import SENSORS as TRACK_SENSORS
@@ -40,6 +41,7 @@ ICONS={
 'tune':'<path d="M3 6h5m4 0h9M3 18h10m4 0h4M3 12h12m4 0h2"/><circle cx="10" cy="6" r="2"/><circle cx="15" cy="18" r="2"/><circle cx="17" cy="12" r="2"/>',
 'arrow':'<path d="M3 12h18m-6-6 6 6-6 6"/>',
 'path':'<circle cx="5" cy="18" r="2"/><circle cx="19" cy="6" r="2"/><path d="M7 18h10a3 3 0 0 0 0-6H7a3 3 0 0 1 0-6h10"/>',
+'pin':'<path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2.7"/>',
 'axis':'<path d="M2 12h20M6 8v8m12-8v8M12 4v16"/>',
 'target':'<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 1v4m0 14v4M1 12h4m14 0h4"/>',
 'speed':'<path d="M3 18a10 10 0 1 1 18 0M12 14l5-6"/><circle cx="12" cy="14" r="2"/>',
@@ -230,8 +232,9 @@ class WallRail:
                ('S3', 'X3', 1840/3051), ('S4', 'X6', 1))
 
     def __init__(self, width, height):
-        w, h = min(width * .88, 660), min(height - 80, 154)
-        self.rect = QRectF((width-w)/2, (height-h-14)/2, w, h)
+        # Leave room above for S1–S4 and below for Tx/AWG and the marker controls.
+        w, h = min(width * .88, 660), min(height - 108, 154)
+        self.rect = QRectF((width-w)/2, min((height-h-14)/2, height-h-75), w, h)
         self.radius = h/2
         self.left = self.rect.left() + self.radius
         self.span = w - h
@@ -294,6 +297,7 @@ class TravelPlan(QWidget):
         self.setMouseTracking(True)
         self.marker = None
         self.dragging = False
+        self.tx_pin = icon('pin','white',16)
         self.marker_bar = QWidget()
         self.marker_bar.setToolTip('手动标记靠墙平台，只有 PLC 起点选档模式会使用。拖动后须重新预检。')
         row = box(self.marker_bar, gap=12)
@@ -376,6 +380,27 @@ class TravelPlan(QWidget):
             self.mark_at(event.position())
             self.setCursor(Qt.OpenHandCursor if self.on_rail(event.position()) else Qt.ArrowCursor)
 
+    def draw_transmitter(self,p,rail):
+        # Fixed physical landmark on the near side, independent of travel direction.
+        p.save()
+        font=p.font()
+        font.setWeight(QFont.DemiBold)
+        p.setFont(font)
+        text='Tx/AWG'
+        width=p.fontMetrics().horizontalAdvance(text)+38
+        anchor=rail.point(1,5*pi/6)
+        tip=QPointF(anchor.x()+12,rail.rect.bottom()+12)
+        tag=QRectF(min(tip.x()-width/2,self.width()-width-10),tip.y(),width,24)
+        p.setPen(QPen(QColor('#6586b3'),1.5))
+        p.drawLine(anchor+QPointF(3,5),tip)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor('#214876'))
+        p.drawRoundedRect(tag,7,7)
+        self.tx_pin.paint(p,round(tag.left())+8,round(tag.top())+4,16,16)
+        p.setPen(Qt.white)
+        p.drawText(tag.adjusted(28,0,-10,0),Qt.AlignCenter,text)
+        p.restore()
+
     def paintEvent(self,event):
         p=QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
@@ -414,6 +439,7 @@ class TravelPlan(QWidget):
             p.setPen(QPen(QColor(BLUE),3,Qt.SolidLine,Qt.RoundCap))
             for dy in (-8,8):
                 p.drawLine(QPointF(x,cy),QPointF(x-a.sign*11,cy+dy))
+            self.draw_transmitter(p,rail)
 
             for name, pin, u in rail.sensors:
                 point = rail.point(u)
@@ -440,11 +466,15 @@ class TravelPlan(QWidget):
             p.setPen(QColor(NAVY))
             direction='正向' if a.sign>0 else '反向'
             end='到距离停车' if a.stop_by=='distance' else '到时间停车'
-            p.drawText(QRectF(0,y-23,self.width(),22),Qt.AlignCenter,f'{direction}环形运行    ·    {end}')
-            p.setPen(QColor(MUTED))
+            title=f'{direction}环形运行    ·    {end}'
             detail=(f'直线 {a.speed:g} mm/s    ·    弯道 {a.curve_speed:g} mm/s'
                     if a.two_speed else '弯道与 A / B 区按 PLC 设定切换速度')
-            p.drawText(QRectF(0,y+1,self.width(),22),Qt.AlignCenter,detail)
+            if rail.rect.height()<68:
+                p.drawText(rail.rect,Qt.AlignCenter,f'{title}    ·    {detail}')
+            else:
+                p.drawText(QRectF(0,y-23,self.width(),22),Qt.AlignCenter,title)
+                p.setPen(QColor(MUTED))
+                p.drawText(QRectF(0,y+1,self.width(),22),Qt.AlignCenter,detail)
             return
         left,right=68,self.width()-68
         y=self.height()/2-3
@@ -596,6 +626,65 @@ class Studio(QWidget):
         footer.addWidget(self.records);footer.addWidget(self.export);footer.addWidget(self.report)
         self.timer=QTimer(self);self.timer.timeout.connect(self.poll);self.timer.start(45)
         self.select('control')
+        self.motion_file=self.store.root/'motion.json'
+        self.motion_choices=dict(route=self.route,pair=self.pair,strategy=self.strategy,
+                                 distance_unit=self.units[0],speed_unit=self.units[1],time_unit=self.time_unit)
+        self.motion_fields=dict(distance=self.inputs[0],time=self.inputs[1],speed=self.inputs[2],
+                                curve_speed=self.curve_speed,lead=self.inputs[4])
+        self.restore_motion()
+
+    def motion_values(self):
+        # Only form inputs belong here. Calibration and live state have separate lifetimes.
+        return {**{key:w.currentText() for key,w in self.motion_choices.items()},
+                **{key:w.text().strip() for key,w in self.motion_fields.items()},
+                'reverse':self.dirgroup.checkedId()==1,'expanded':self.advanced.isChecked()}
+
+    def apply_motion(self,values):
+        # Restore numbers in their original units, without triggering convert() mid-load.
+        for key,w in self.motion_choices.items():
+            if w.findText(values[key])<0:raise ValueError(key)
+            with QSignalBlocker(w):w.setCurrentText(values[key])
+        self.old_units=tuple(w.currentText() for w in self.units)
+        self.old_time=self.time_unit.currentText()
+        for key,w in self.motion_fields.items():
+            if not isfinite(float(values[key])):raise ValueError(key)
+            with QSignalBlocker(w):w.setText(values[key])
+        self.dirgroup.button(int(values['reverse'])).setChecked(True)
+        self.advanced.setChecked(values['expanded'])
+        self.refresh()
+
+    def restore_motion(self):
+        self.saved_motion=self.motion_values()
+        try:
+            values=json.loads(self.motion_file.read_text(encoding='utf8'))
+            if not isinstance(values,dict) or any(type(values.get(k)) is not type(v)
+                                                  for k,v in self.saved_motion.items()):
+                raise ValueError('运动参数格式无效')
+            self.apply_motion(values)
+            if not self.valid:raise ValueError('运动参数无效')
+        except FileNotFoundError:
+            return
+        except (OSError,ValueError,OverflowError):
+            self.apply_motion(self.saved_motion)
+            self.message.setText('上次的运动参数无法使用，已恢复默认值。请核对参数和方向。')
+        else:
+            self.saved_motion=self.motion_values()
+            self.message.setText('已恢复上次的运动参数。请核对方向、速度和起点，重新预检。')
+
+    def save_motion(self):
+        if self.mode!='control' or not self.valid:return
+        values=self.motion_values()
+        # Switching away from dual speed can leave an unfinished curve entry hidden.
+        if not self.two_speed:
+            try:curve=float(values['curve_speed'])
+            except ValueError:curve=0
+            if not 0<curve<=MAX_CURVE_MM_S:values['curve_speed']=self.saved_motion['curve_speed']
+        if values==self.saved_motion:return
+        try:
+            write_json(self.motion_file,values)
+            self.saved_motion=values
+        except OSError as exc:
+            print(f'无法保存运动参数：{exc}',file=sys.stderr)
 
     def setup_sidebar(self,body):
         panel=QFrame();panel.setObjectName('card');panel.setFixedWidth(338)
@@ -838,6 +927,7 @@ class Studio(QWidget):
     def select(self,mode):
         if self.running:return
         if mode not in ('control','monitor','profile'):raise ValueError(mode)
+        if mode!='control':self.save_motion()
         self.mode=mode
         self.checked=None
         for key,widget in self.nav.items():
@@ -1244,6 +1334,7 @@ class Studio(QWidget):
         mode=self.job
         self.job=None
         self.running=False
+        if mode=='control':self.save_motion()
         self.folder=folder
         for w in self.locked_widgets():w.setEnabled(True)
         self.halt.setEnabled(False)
@@ -1350,7 +1441,9 @@ class Studio(QWidget):
 
     def closeEvent(self,e):
         if self.running:self.cancel();e.ignore()
-        else:e.accept()
+        else:
+            self.save_motion()
+            e.accept()
 
 
 if __name__=='__main__':
