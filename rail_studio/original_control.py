@@ -10,7 +10,7 @@ from rail_studio.experiment import bits
 from rail_studio.rail import read_words, receive, snapshot
 from rail_studio.limits import (NOMINAL, speed_check, hz_check, max_command_hz, segment_speed,
     MAX_SEGMENT_MM, MAX_MM_S, MIN_HZ, PLC_MAX_HZ, TRIAL_HZ, TRIAL_MM_S, TRIAL_DISTANCE_MM)
-from rail_studio.plc_link import READ_LIMIT_MS, LinkError, ReadCycle, SlowRead, delay_reason, open_socket
+from rail_studio.plc_link import READ_LIMIT_MS, LinkError, ReadCycle, SlowRead, delay_reason, open_socket, read_limit_ms
 from rail_studio.limits import MAX_CURVE_MM_S, PLC_CURVE_HZ
 from rail_studio import track
 
@@ -366,7 +366,7 @@ def check_stationary(r, start_inputs=None):
         reasons.append("尚未空闲 " + "、".join(f"{k}={r[k]:g}" for k in IDLE_KEYS if r[k]))
     if start_inputs is not None and zone_inputs(r)!=start_inputs:
         reasons.append("变速输入与预检不符，请重新检查")
-    if r['read_ms']>READ_LIMIT_MS:
+    if r['read_ms']>read_limit_ms(r):
         if not reasons:
             raise SlowRead("禁止启动 · "+delay_reason(r))
         reasons.append(delay_reason(r))
@@ -406,6 +406,7 @@ class Session:
         self.notify=notify or (lambda r:None)
         # Ring runs stream their full sample log separately.
         self.rows=deque(maxlen=128) if task.ring else []
+        self.start_rows=[]  # Ring runs discard early samples from self.rows.
         self.first_active=self.last_position=self.last_change=None
         self.motion_start=None
         self.peak_speed=0.
@@ -446,6 +447,8 @@ class Session:
             if phase=='停车确认' and interlocks(row):
                 self.stop_interlock=True
         self.rows.append(row)
+        if phase=='启动前' or (phase=='运动' and len(self.start_rows)<6):
+            self.start_rows.append(row)
         self.notify(row.copy())
         return row
 

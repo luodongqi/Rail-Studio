@@ -22,7 +22,7 @@ from rail_studio.calibration_ui import CalibrationDialog, HistoryDialog, confirm
 from rail_studio.zone_ui import SpeedDialog
 from rail_studio.track import SENSORS as TRACK_SENSORS
 from rail_studio.diagnostic_ui import DiagnosticDialog
-from rail_studio.plc_link import IP, PORT, LinkError, READ_LIMIT_MS
+from rail_studio.plc_link import IP, PORT, LinkError, read_limit_ms
 
 MAPPED = '原厂双速 · 四区映射'
 FOUR_ZONE = '原厂四区'
@@ -1288,11 +1288,11 @@ class Studio(QWidget):
             else:
                 self.append(item);dirty=True
                 self.last_read=(item['pc_time'][11:19],item['read_ms'])
-                self.slow_poll |= item['read_ms']>READ_LIMIT_MS
+                self.slow_poll |= item['read_ms']>read_limit_ms(item)
         if dirty:
             if self.running and not self.stop.is_set() and not self.issue:
                 r=self.rows[-1]
-                if r['read_ms']>READ_LIMIT_MS:
+                if r['read_ms']>read_limit_ms(r):
                     self.set_link('读取超限','#b05015')
                 else:
                     self.set_link('PLC 读取中',TEAL)

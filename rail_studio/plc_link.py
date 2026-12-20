@@ -8,6 +8,7 @@ import time
 IP = "192.168.1.5"
 PORT = 502
 READ_LIMIT_MS = 300
+PREFLIGHT_READ_LIMIT_MS = 400
 CONTROL_TIMEOUT = READ_LIMIT_MS / 1000
 CONNECT_TIMEOUT = 1.6
 
@@ -88,8 +89,12 @@ class ReadCycle:
         return value
 
 
+def read_limit_ms(row):
+    return PREFLIGHT_READ_LIMIT_MS if row.get("phase") == "预检" else READ_LIMIT_MS
+
+
 def delay_reason(row):
-    detail = f"读取一轮 {row['read_ms']:.1f} ms，超过 {READ_LIMIT_MS} ms"
+    detail = f"读取一轮 {row['read_ms']:.1f} ms，超过 {read_limit_ms(row)} ms"
     if row.get("slow_read"):
         detail += f"（最慢 {row['slow_read']} 用时 {row['slow_ms']:.1f} ms）"
     return detail

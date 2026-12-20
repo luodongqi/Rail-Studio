@@ -6,7 +6,8 @@ from tkinter import filedialog
 from rail_studio.dashboard import Dashboard
 import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
+from statistics import median
 from pathlib import Path
 from dataclasses import asdict,replace
 from queue import SimpleQueue, Queue, Full
@@ -192,6 +193,41 @@ def speed_summary(result):
     return text
 
 
+def start_timing(rows,commands,sign):
+    sent=next((t for t,key,value,state in commands
+               if key=='M11' and value==1 and state=='已应答'),None)
+    if sent is None or not rows:
+        return None
+    before=rows[0]
+    origin=datetime.fromisoformat(before['pc_time'])-timedelta(seconds=before['t_s'])
+
+    def local(t):
+        return (origin+timedelta(seconds=t)).isoformat(timespec='milliseconds')
+
+    timing=dict(command_pc_time=local(sent),first_pulse_sample_pc_time=None,
+                estimated_pulse_start_pc_time=None)
+    estimates=[]
+    hz=None
+    for r in rows[1:]:
+        count=r['D100']*sign
+        if not (r['M21'] and r['D202']==10) or count<=0 or r['D100']==before['D100']:
+            if estimates:break
+            continue
+        if hz is None:
+            timing['first_pulse_sample_pc_time']=r['pc_time']
+            first_reply=r['t_s']
+            hz=r['D506']*sign
+        if hz<=0 or r['D506']*sign!=hz:break
+        # Approximate the PLC read instant by the D100 request/reply midpoint.
+        estimates.append((r['position_request_s']+r['t_s'])/2-count/hz)
+        if len(estimates)==3:break
+    if len(estimates)>=2 and max(estimates)-min(estimates)<=.005:
+        start=median(estimates)
+        if sent<=start<=first_reply:
+            timing['estimated_pulse_start_pc_time']=local(start)
+    return timing
+
+
 def _control(task,stop,notify,root):
     device=connect()
     backup=None
@@ -260,6 +296,7 @@ def _control(task,stop,notify,root):
                       mapping_restored=session.mapping_restored,mapped_hz=task.running_zones if task.zones else None)
         if log and log.observation:
             detail['curve_trace']=log.observation
+    detail['start_timing']=start_timing(session.start_rows,session.log,task.sign)
     if folder:(folder/'trial.json').write_text(json.dumps(detail,ensure_ascii=False,indent=2),encoding='utf8')
     return folder,detail
 
