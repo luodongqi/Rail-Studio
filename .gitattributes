@@ -3,3 +3,4 @@
 *.png -text
 /vendor/PLC/Untitled0.* -text
 /vendor/HMI/*.emtp -text
+/plc/start_zone/ES3/Untitled0.* binary

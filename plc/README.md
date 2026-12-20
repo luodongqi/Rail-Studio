@@ -1,8 +1,10 @@
-# S1/S4 双速控制 · PLC 接入和验收
+# Rail Studio PLC 工程
 
-**当前状态**　[FB_RailS1S4.st](FB_RailS1S4.st) 是 IEC 61131-3 结构化文本功能块源文件。尚未在 ISPSoft 中完成编译、集成、下载或设备验证。通用语法检查不能替代这些步骤。原厂程序仍会在 X3、X4 改速，不支持本协议。初始 Commissioned 必须为 FALSE。
+当前 Qt 环形起点选档使用 [RailStart v2](start_zone/README.md)。[打开独立 ES3 工程](start_zone/ES3/Untitled0.isp)时请保留全部配套文件。
 
-配套上位机见 [track.py](../rail_studio/track.py)。现场接入需在原厂工程的**独立副本**中进行，保留原始工程及配套文件。以下是接口约定和接入条件。厂商编辑器可能需要将变量表与代码体分别录入，定时器实例、地址映射、字序、输入滤波、扫描时间及停机路径均需在目标设备上复核。
+# 历史设计 · S1/S4 v1（未部署）
+
+以下内容只适用于旧版 [FB_RailS1S4.st](FB_RailS1S4.st) 草案。其 D3100 协议和寻位策略与当前上位机不兼容，不要混用。原始设计及 Python 代码可在 Git 标签 `rail-before-start-zone-20261220` 中查阅。
 
 ## 工作原理
 

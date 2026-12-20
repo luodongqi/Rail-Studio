@@ -8,7 +8,7 @@ from math import atan2,ceil,cos,degrees,sin
 from pathlib import Path
 from queue import SimpleQueue
 from threading import Event,Thread
-from PySide6.QtCore import Qt,QTimer,QRectF,QPointF,QSize,QUrl
+from PySide6.QtCore import Qt,QTimer,QRectF,QPointF,QSize,QUrl,Signal
 from PySide6.QtGui import QColor,QFont,QPainter,QPainterPath,QPen,QLinearGradient,QPixmap,QIcon,QDesktopServices
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication,QWidget,QLabel,QFrame,QPushButton,QVBoxLayout,
@@ -26,7 +26,7 @@ from rail_studio.plc_link import IP, PORT, LinkError, read_limit_ms
 
 MAPPED = '原厂双速 · 四区映射'
 FOUR_ZONE = '原厂四区'
-SELECTOR = 'S1 / S4 双速'
+SELECTOR = 'PLC 双速 · 起点选档'
 
 
 NAVY='#14253c'
@@ -250,6 +250,12 @@ class WallRail:
                        self.rect.center().y() - self.radius*cos(angle))
 
     @classmethod
+    def on_straight(cls, marker):
+        if marker is None:return False
+        u,angle=marker
+        return angle==0 and 0<u<1 and all(abs(u-pos)>.02 for _,_,pos in cls.sensors)
+
+    @classmethod
     def describe(cls, marker, task):
         """Return the marked section and the next wall sensor, if unambiguous."""
         u, angle = marker
@@ -269,9 +275,7 @@ class WallRail:
         name, pin, _ = cls.sensors[index]
         if index in (0, 3):
             role = '出弯' if angle else '入弯'
-        elif task.uses_selector:
-            role = '仅记录'
-        elif task.map_zones:
+        elif task.two_speed:
             role = '直线速度'
         else:
             role = 'B 区' if index == 1 else 'A 区'
@@ -281,6 +285,7 @@ class WallRail:
 
 class TravelPlan(QWidget):
     """Motion preview with a manual wall-side position estimate."""
+    marker_changed=Signal()
     def __init__(self):
         super().__init__()
         self.task=None
@@ -290,7 +295,7 @@ class TravelPlan(QWidget):
         self.marker = None
         self.dragging = False
         self.marker_bar = QWidget()
-        self.marker_bar.setToolTip('按目视位置标记，不读取设备位置，也不改变速度或预检结果。')
+        self.marker_bar.setToolTip('手动标记靠墙平台，只有 PLC 起点选档模式会使用。拖动后须重新预检。')
         row = box(self.marker_bar, gap=12)
         row.addStretch()
         self.marker_caption = label('手动估计 · 不改变起步速度', 'muted')
@@ -322,16 +327,20 @@ class TravelPlan(QWidget):
             self.update()
 
     def clear_marker(self):
+        if self.marker is None:return
         self.marker = None
         self.update_marker()
+        self.marker_changed.emit()
 
     def update_marker(self):
         for widget in (self.marker_caption, self.marker_section, self.clear_mark):
             widget.setVisible(self.marker is not None)
         if self.marker is None:
-            self.marker_text.setText('靠墙平台未标记    ·    点击上方轨道或拖动滑块')
+            self.marker_text.setText('未标记 · 弯道档起步    ·    点击上方轨道或拖动滑块')
         else:
             section, hint = WallRail.describe(self.marker, self.task)
+            gear='直线档请求' if WallRail.on_straight(self.marker) else '弯道档起步'
+            self.marker_caption.setText(gear if self.task.uses_selector else '仅记录 · 不改变起步速度')
             self.marker_section.setText(section)
             self.marker_text.setText(hint)
         self.update()
@@ -346,6 +355,7 @@ class TravelPlan(QWidget):
     def mark_at(self, point):
         self.marker = self.wall_rail().project(point)
         self.update_marker()
+        self.marker_changed.emit()
 
     def mousePressEvent(self, event):
         if (event.button() == Qt.LeftButton and self.task and self.task.ring
@@ -492,6 +502,7 @@ class Studio(QWidget):
         self.job=None
         self.checked_zones=()
         self.checked_inputs=()
+        self.checked_position=None
         self.suggested_hz=None
         self.issue=''
         self.last_read=None
@@ -668,7 +679,7 @@ class Studio(QWidget):
         self.advanced=button('更多参数',self.toggle_advanced,'small')
         self.advanced.setCheckable(True)
         f.insertWidget(f.indexOf(self.lines[3][0]),self.advanced)
-        self.strategy=combo([MAPPED,FOUR_ZONE])
+        self.strategy=combo([SELECTOR,MAPPED,FOUR_ZONE])
         self.strategy_row=group('速度控制',self.strategy)[0]
         f.insertWidget(f.indexOf(self.lines[3][0]),self.strategy_row)
         self.strategy.currentIndexChanged.connect(self.change_route)
@@ -717,6 +728,7 @@ class Studio(QWidget):
         layout.addSpacing(2)
         layout.addLayout(values)
         self.plan=TravelPlan();layout.addWidget(self.plan,1)
+        self.plan.marker_changed.connect(self.invalidate_marker)
         details=box()
         details.addWidget(badge('pulse'))
         self.plan_detail=label('','note');self.plan_detail.setWordWrap(True)
@@ -894,8 +906,9 @@ class Studio(QWidget):
                 else:
                     self.plan_note.setText('确认运动后临时设置四区，停稳后逐项核对并恢复。无需配套双速 PLC。')
             elif self.two_speed:
-                self.plan_note.setText('仅配套双速 PLC 可用。四区原值不改写。' if seconds<=0 else
-                                       '双速 PLC 已就绪。请确认全环通行、独立保护及减速余量。')
+                gear='直线' if WallRail.on_straight(self.plan.marker) and not self.checked_inputs else '弯道'
+                self.plan_note.setText('需 RailStart v2。未标记或传感器触发时用弯道档。' if seconds<=0 else
+                                       f'起步已选{gear}档，请核对位置和减速余量。')
             elif self.stop_by!='segment':
                 self.plan_note.setText('确认后临时设置弯后速度，停稳后恢复。弯道与 A/B 区保持原值。' if seconds<=0 else
                     f'弯后 D504  {self.checked_zones[1]:,} → {self.running_task.hz:,} Hz    ·    弯道、A/B 区保持原值')
@@ -917,11 +930,17 @@ class Studio(QWidget):
     def map_zones(self):
         return self.two_speed and self.strategy.currentText()==MAPPED
 
+    def invalidate_marker(self):
+        if self.checked is not None and self.strategy.currentText()==SELECTOR and self.two_speed:
+            self.checked=None
+            self.message.setText('起点标记已改变，请重新预检。')
+            self.sync_actions()
+
     def change_route(self):
         self.checked=None
         self.message.setStyleSheet('')
         self.message.setText('原厂 PLC 使用 D502 作为弯道速度，D504、D510、D512 统一为直线速度。' if self.map_zones else
-                             '双速模式由 PLC 根据 S1、S4 切换。S2、S3 仅记录。' if self.two_speed else
+                             '按实际位置标记靠墙平台。未标记、靠近传感器或已有输入触发时，以弯道档起步。' if self.two_speed else
                              '环形从弯道速度起步，PLC 出弯后切换到指定速度。预检只读，确认实机运动后才会写入。'
                              if self.stop_by!='segment' else '单段模式不跨变速点，距离或时间先到即请求停车。')
         self.refresh()
@@ -939,7 +958,7 @@ class Studio(QWidget):
         self.message.setText('已按上次 D504 填写弯后速度。请核对参数后重新检查设备。')
 
     def load_curve_preset(self):
-        if self.running or not self.map_zones or self.stop_by!='time':return
+        if self.running or not self.two_speed or self.stop_by!='time':return
         self.checked=None
         self.units[1].setCurrentText('mm/s')
         self.inputs[2].setText('40')
@@ -1004,7 +1023,7 @@ class Studio(QWidget):
         ring=self.stop_by!='segment'
         self.toggle_advanced()
         self.curve_row.setVisible(self.two_speed)
-        self.curve_preset.setVisible(self.map_zones and self.stop_by=='time')
+        self.curve_preset.setVisible(self.two_speed and self.stop_by=='time')
         self.dir_label.setText('靠墙平台' if ring else '运动方向')
         self.dirgroup.button(0).setText('←  正向' if ring else '正向  →')
         self.dirgroup.button(1).setText('反向  →' if ring else '←  反向')
@@ -1016,11 +1035,11 @@ class Studio(QWidget):
         self.preset.setVisible(not ring and self.mode!='monitor')
         if self.mode=='control':
             self.title.setText('环形运行' if ring else '单段运动')
-            self.limit.setText('直线 ≤ 3 m/s    ·    弯道 ≤ 200 mm/s' if self.two_speed else
+            self.limit.setText(f'直线 ≤ 3 m/s    ·    弯道 ≤ {200 if self.map_zones else 100} mm/s' if self.two_speed else
                                '分区按 PLC 设置，按指定条件停车。' if ring else
                                f'单段 ≤ {MAX_SEGMENT_MM:,} mm   ·   速度 ≤ {MAX_MM_S/1000:g} m/s   ·   1–120 s')
         self.plan_tag.setText('原厂双速  ·  尚未启动' if self.map_zones else
-                              'S1 / S4 双速  ·  尚未启动' if self.two_speed else
+                              'PLC 起点选档  ·  尚未启动' if self.two_speed else
                               '原厂四区  ·  尚未启动' if ring else '相对位移  ·  尚未启动')
         self.plan_labels[0].setText('实际路程' if self.stop_by=='time' else '目标行程' if ring else '目标位移')
         self.plan_labels[1].setText('直线速度' if self.two_speed else '弯后速度' if ring else '设定速度')
@@ -1074,7 +1093,7 @@ class Studio(QWidget):
                             text=f'起步按弯道档 {a.curve_hz/a.k:.2f} mm/s。{exit}、S2、S3 切直线速度，{entry} 切回弯道速度。'
                             self.plan_detail.setText(f'{goal}   ·   D502  {a.curve_hz:,} Hz   ·   D504 / D510 / D512  {a.hz:,} Hz')
                         else:
-                            text=f'按弯道速度寻位。{entry} 入弯，{exit} 出弯后加速。'
+                            text=f'标记直线可申请直线档。{entry} 入弯减速，{exit}、S2、S3 切直线档。'
                     if idx==0:text+='计时从启动开始。'
             self.summary.setStyleSheet('')
             self.valid=True
@@ -1116,7 +1135,7 @@ class Studio(QWidget):
         for i,(w,txt) in enumerate(self.bits):
             if self.two_speed and i>=3:
                 txt=('S3  X3','S2  X4','S1  X5','S4  X6')[i-3]
-                inner='直线速度' if self.map_zones else '仅记录'
+                inner='直线速度'
                 roles=(inner,inner,'入弯','出弯') if self.dirgroup.checkedId()==0 else (inner,inner,'出弯','入弯')
                 w.setToolTip(txt+' · '+roles[i-3])
             else:
@@ -1156,7 +1175,9 @@ class Studio(QWidget):
             if a.ring:
                 if not self.checked_zones:return
                 section=WallRail.describe(self.plan.marker,a)[0] if self.plan.marker is not None else None
-                try:a=replace(a,zones=self.checked_zones,marked_section=section)
+                straight=a.uses_selector and WallRail.on_straight(self.plan.marker)
+                try:a=replace(a,zones=self.checked_zones,marked_section=section,marked_straight=straight,
+                              checked_position=self.checked_position if a.uses_selector else None)
                 except (ValueError,RuntimeError) as exc:
                     QMessageBox.warning(self,'分区核对失败',str(exc));return
                 target=(f'累计 {abs(a.mm):g} mm' if a.stop_by=='distance' else
@@ -1167,11 +1188,13 @@ class Studio(QWidget):
                     description=(f'原厂双速 · 四区映射，{target}停车，提前 {a.lead:g} s。\n'
                                  '临时设置四区与方向，逐项回读后触发启停。')
                 elif a.uses_selector:
-                    description=(f'S1/S4 双速，{target}停车，提前 {a.lead:g} s。\n'
-                                 '向 PLC 提交本次双速请求和心跳，设置方向并触发启停。四区原值保持不变。')
-                start_hz=a.curve_hz if a.two_speed else a.zones[0]
-                description+=(f'\n手动起点为{section or "未标记"}（仅记录）。'
-                              f'按弯道档 {start_hz/a.k:.2f} mm/s（{start_hz:,} Hz）起步。')
+                    description=(f'PLC 起点选档，{target}停车，提前 {a.lead:g} s。\n'
+                                 '提交一次性任务号、起步档和心跳，临时设置方向。四区原值保持不变。')
+                start_hz=a.hz if a.start_gear==2 else a.curve_hz if a.two_speed else a.zones[0]
+                description+=f'\n手动起点 {section or "未标记"}{"（仅记录）" if not a.uses_selector else ""}。'
+                description+=f'按{"直线" if a.start_gear==2 else "弯道"}档 {start_hz/a.k:.2f} mm/s（{start_hz:,} Hz）起步。'
+                if a.start_gear==2:
+                    description+='\n将立即使用直线指令。请目视确认平台位于直线，两台平台均有足够入弯减速距离。'
             else:
                 description=(f'{abs(a.mm):g} mm    ·    {a.seconds:g} s\n'
                              f'速度 {a.speed:g} mm/s（{a.speed/1000:g} m/s），频率 {a.hz} Hz，目标 {a.sign*a.target:+,} 脉冲。\n'
@@ -1182,8 +1205,8 @@ class Studio(QWidget):
             if QMessageBox.warning(self,'实机运动确认',prompt,QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
             if self.checked is None or time.monotonic()-self.checked>120:
                 self.message.setText('预检已过期，请重新检查。');return
-            self.plan.clear_marker()
         self.checked=None;self.running=True;self.job=mode;self.stop.clear();self.k=a.k
+        if mode=='control':self.plan.clear_marker()
         self.adopt.hide()
         self.running_task=a
         self.slow_poll=False
@@ -1209,7 +1232,7 @@ class Studio(QWidget):
         Thread(target=run,daemon=False).start()
 
     def locked_widgets(self):
-        return (*self.nav.values(),self.tools,self.calibrate,self.form,self.preset,self.diagnostic,
+        return (*self.nav.values(),self.tools,self.calibrate,self.form,self.plan,self.preset,self.diagnostic,
                 self.export,self.report,self.check_button,self.go)
 
     def cancel(self):
@@ -1247,6 +1270,7 @@ class Studio(QWidget):
             if not self.stop.is_set() and len(self.rows)==4 and 'checked_at' in info:
                 self.checked_zones=tuple(self.rows[-1][key] for key in ZONE_KEYS)
                 self.checked_inputs=info['checked_inputs']
+                self.checked_position=self.rows[-1]['D100']
                 self.checked=info['checked_at']
                 hz=self.checked_zones[1]
                 if self.running_task.ring and not self.running_task.two_speed and MIN_HZ<=hz<=max_command_hz(self.k) and hz!=self.running_task.hz:

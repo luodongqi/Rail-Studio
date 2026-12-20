@@ -127,7 +127,7 @@ class RingLog:
         self.summary=info
         self.stop_s=None
         self.observation=None
-        trace=CurveTrace(task) if task.map_zones and task.hz>task.curve_hz else None
+        trace=CurveTrace(task) if task.two_speed and task.hz>task.curve_hz else None
         def stream():
             self.ready.set()
             while True:
@@ -195,7 +195,7 @@ def speed_summary(result):
 
 def start_timing(rows,commands,sign):
     sent=next((t for t,key,value,state in commands
-               if key=='M11' and value==1 and state=='已应答'),None)
+               if ((key=='M11' and value==1) or key=='D1528') and state=='已应答'),None)
     if sent is None or not rows:
         return None
     before=rows[0]
@@ -247,7 +247,8 @@ def _control(task,stop,notify,root):
         if task.map_zones:
             info=f'原厂双速 · {target}停车 · 直线 {task.hz} Hz · 弯道 {task.curve_hz} Hz · 原四区 {task.zones} Hz'
         elif task.uses_selector:
-            info=f'S1/S4 双速 · {target}停车 · 直线 {task.hz} Hz · 弯道 {task.curve_hz} Hz'
+            info=(f'PLC 起点选档 · {target}停车 · 直线 {task.hz} Hz · 弯道 {task.curve_hz} Hz'
+                  f' · 起步{"直线" if task.start_gear==2 else "弯道"}档')
         else:
             info=f"环形 · {target}停车 · 弯后设定 {task.sign*task.hz} Hz · 原分区 {task.zones} Hz · 本次分区 {task.running_zones if task.zones else '未确认'} Hz"
     log=None
@@ -294,8 +295,10 @@ def _control(task,stop,notify,root):
     if task.map_zones:
         detail.update(backup=backup, mapping_verified=session.mapping_verified,
                       mapping_restored=session.mapping_restored,mapped_hz=task.running_zones if task.zones else None)
-        if log and log.observation:
-            detail['curve_trace']=log.observation
+    if task.uses_selector:
+        detail.update(backup=backup,requested_gear=task.start_gear,protocol="RailStart v2")
+    if log and log.observation:
+        detail['curve_trace']=log.observation
     detail['start_timing']=start_timing(session.start_rows,session.log,task.sign)
     if folder:(folder/'trial.json').write_text(json.dumps(detail,ensure_ascii=False,indent=2),encoding='utf8')
     return folder,detail

@@ -6,6 +6,20 @@ from rail_studio.original_control import Task
 
 
 class RingTests(unittest.TestCase):
+    def test_start_gear_and_limits(self):
+        task = Task(-700, 7, stop_by="distance", curve_speed=20, marked_straight=True,
+                    zones=(10498, 78740, 78740, 78740))
+        self.assertEqual(task.running_zones, task.zones)
+        self.assertEqual(task.start_gear, 1)
+        marked = replace(task, start_inputs=())
+        self.assertEqual(marked.start_gear, 2)
+        self.assertEqual(replace(marked, start_inputs=('X6',)).start_gear, 1)
+        self.assertEqual(replace(marked, marked_straight=False).start_gear, 1)
+        limit = replace(marked, mm=3000, seconds=1, curve_speed=100)
+        self.assertEqual((limit.hz, limit.curve_hz), (157479, 5249))
+        with self.assertRaises(ValueError):
+            replace(limit, curve_speed=100.01)
+
     def test_units_and_count_limit(self):
         m = solve(PAIRS[2], "", 1, 20, time_unit="时")
         self.assertEqual((m.seconds, m.mm), (3600, 72000))
