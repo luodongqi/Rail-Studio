@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 
-def evaluate(rows):
+def evaluate(rows, *, fixed_k=None):
     samples = []
     for line, row in enumerate(rows, 2):
         try:
@@ -23,12 +23,17 @@ def evaluate(rows):
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise ValueError(f"第 {line} 行数据无效，{exc}") from exc
     cal = [(p,s) for _,p,s,t in samples if t is None]
-    if not cal:
-        raise ValueError("请填写至少一行独立标定数据")
-    try:
-        k = sum(p*s for p,s in cal)/sum(s*s for _,s in cal)
-    except (ZeroDivisionError, OverflowError) as exc:
-        raise ValueError("请核对标定位移与脉冲数量级") from exc
+    if fixed_k is not None:
+        if cal or not samples:
+            raise ValueError("固定系数验证只能包含验收数据")
+        k = fixed_k
+    else:
+        if not cal:
+            raise ValueError("请填写至少一行独立标定数据")
+        try:
+            k = sum(p*s for p,s in cal)/sum(s*s for _,s in cal)
+        except (ZeroDivisionError, OverflowError) as exc:
+            raise ValueError("请核对标定位移与脉冲数量级") from exc
     if not math.isfinite(k) or k <= 0:
         raise ValueError("请核对标定位移与脉冲数量级")
     return k, [(i,p/k,s-t,s-p/k) for i,p,s,t in samples if t is not None]
@@ -36,7 +41,11 @@ def evaluate(rows):
 
 def check_report(rows):
     rows = list(rows)
-    k, tests = evaluate(rows)
+    fixed = {row.get("固定系数pulse/mm") or "" for row in rows}
+    if len(fixed) > 1:
+        raise ValueError("请使用统一的验证系数")
+    value = next(iter(fixed), "")
+    k, tests = evaluate(rows, fixed_k=float(value) if value else None)
     tolerances = {float(row.get("验收容差mm") or 10) for row in rows}
     if len(tolerances) != 1:
         raise ValueError("请使用统一的验收容差")
@@ -53,7 +62,7 @@ if __name__ == "__main__":
             k, tests, tolerance = check_report(csv.DictReader(f))
     except (ValueError,OSError) as exc:
         raise SystemExit(str(exc))
-    print(f"标定系数 {k:.6f} pulse/mm")
+    print(f"脉冲系数 {k:.6f} pulse/mm")
     for i,est,err,res in tests:
         print(f"第{i}行 指令估算 {est:.3f} mm，实测减目标 {err:+.3f} mm，实测减估算 {res:+.3f} mm")
     if tests:

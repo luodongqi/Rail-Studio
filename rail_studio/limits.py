@@ -12,7 +12,10 @@ PLC_MAX_HZ: Final = 157479
 NOMINAL: Final = PLC_MAX_HZ / MAX_MM_S
 PLC_CURVE_HZ: Final = floor(MAX_CURVE_MM_S*NOMINAL)
 MIN_HZ: Final = 201
-# Low-speed calibration and persistent zone settings retain their original limits.
+# Higher calibration presets stay locked until field validation.
+CALIBRATION_SPEEDS: Final = (20, 40, 60, 80, 100)
+CALIBRATION_ENABLED: Final = (20, 40)
+# Persistent zone settings and ordinary single-segment preflight.
 TRIAL_MM_S: Final = 50
 TRIAL_HZ: Final = 2625
 TRIAL_DISTANCE_MM: Final = 1000

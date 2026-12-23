@@ -11,7 +11,7 @@ from rail_studio.rail import read_words, receive, snapshot
 from rail_studio.limits import (NOMINAL, speed_check, hz_check, max_command_hz, segment_speed,
     MAX_SEGMENT_MM, MAX_MM_S, MIN_HZ, PLC_MAX_HZ, TRIAL_HZ, TRIAL_MM_S, TRIAL_DISTANCE_MM)
 from rail_studio.plc_link import READ_LIMIT_MS, LinkError, ReadCycle, SlowRead, delay_reason, open_socket, read_limit_ms
-from rail_studio.limits import MAX_CURVE_MM_S, PLC_CURVE_HZ
+from rail_studio.limits import MAX_CURVE_MM_S, PLC_CURVE_HZ, CALIBRATION_ENABLED
 from rail_studio import track
 
 PERIOD = .05
@@ -37,13 +37,18 @@ class Task:
     marked_section: str | None = None
     marked_straight: bool = False
     checked_position: int | None = None
+    calibration_speed: int | None = None
 
     def __post_init__(self):
         if not all(map(math.isfinite, (self.mm,self.seconds,self.k,self.lead))):
             raise ValueError("参数必须是有限数")
         if self.stop_by not in ('segment','distance','time'):
             raise ValueError("未知的停车方式")
-        if type(self.map_zones) is not bool or (self.map_zones and not self.two_speed):
+        if self.calibration_speed is not None:
+            if self.map_zones is not True or self.ring or self.two_speed:
+                raise ValueError("校准只允许单段四区同速")
+            self.check_calibration()
+        elif type(self.map_zones) is not bool or (self.map_zones and not self.two_speed):
             raise ValueError("四区映射须指定直线与弯道两档速度")
         if not self.ring and not 0 < abs(self.mm) <= MAX_SEGMENT_MM:
             raise ValueError(f"单段行程须大于 0 且不超过 {MAX_SEGMENT_MM} mm，请核对可用直线距离")
@@ -78,6 +83,8 @@ class Task:
                 self.check_zones(self.zones)
         elif abs(self.target/self.hz-self.seconds) > .1:
             raise ValueError("频率取整误差过大，请调整参数")
+        if self.calibration_speed is not None and self.zones:
+            self.check_zones(self.zones)
 
     @property
     def ring(self):
@@ -105,26 +112,35 @@ class Task:
         return min(round(self.curve_speed*self.k),self.curve_limit_hz)
 
     def original_zone_limit(self,key):
+        # These are the PLC's stored settings, independent of the scale under test.
+        if self.calibration_speed is not None:
+            return PLC_CURVE_HZ if key=='D502' else PLC_MAX_HZ
         if not self.two_speed:return TRIAL_HZ
         return self.curve_limit_hz if key=='D502' else max_command_hz(self.k)
 
     @property
     def running_zones(self):
-        if not self.ring or not self.zones:
-            raise RuntimeError("环形任务缺少已确认的四区读数")
+        if not self.zones or not (self.ring or self.map_zones):
+            raise RuntimeError("任务缺少已确认的四区读数")
+        if self.calibration_speed is not None:return (self.hz,)*4
         if self.map_zones:return (self.curve_hz,self.hz,self.hz,self.hz)
         if self.uses_selector:return self.zones
         return (self.zones[0],self.hz,*self.zones[2:])
 
     def check_zones(self,values,*,applied=False):
-        if len(values)!=4 or any(type(x) is not int or x<MIN_HZ for x in values):
-            raise ValueError("环形运行要求四区均有有效速度，请核对设备速度设置")
+        minimum=0 if self.uses_selector else MIN_HZ
+        if len(values)!=4 or any(type(x) is not int or x<minimum for x in values):
+            raise ValueError("四区均须有有效速度，请核对设备速度设置")
         expected=self.running_zones if applied else self.zones
         if expected and tuple(values)!=expected:
             diff="、".join(f"{key} 期望 {want} 实读 {got} Hz"
                           for key,want,got in zip(ZONE_KEYS,expected,values) if want!=got)
             raise RuntimeError("分区速度发生变化，请停机核对 · "+diff)
-        if self.two_speed:
+        if self.uses_selector:
+            # RailStart drives D506 directly. Stored OEM speeds are not setpoints.
+            for value in values:hz_check(value,NOMINAL)
+            return
+        if self.two_speed or self.map_zones:
             if not (self.map_zones and applied):
                 for key,value in zip(ZONE_KEYS,values):
                     limit=self.original_zone_limit(key)
@@ -150,8 +166,23 @@ class Task:
         return min(round(self.speed*self.k),math.floor(cap*self.k))
 
     def check_calibration(self):
+        if self.calibration_speed is not None:
+            if self.calibration_speed not in CALIBRATION_ENABLED:
+                raise ValueError("该校准速度尚未开放")
+            if not 0 < abs(self.mm) <= TRIAL_DISTANCE_MM:
+                raise ValueError(f"校准单段须大于 0 且不超过 {TRIAL_DISTANCE_MM} mm")
+            if self.seconds != max(1., abs(self.mm)/self.calibration_speed):
+                raise ValueError("校准行程与选定速度不匹配")
+            return
         if self.project_run:
             raise ValueError(f"距离校准限定 {TRIAL_DISTANCE_MM} mm、{TRIAL_MM_S} mm/s、{TRIAL_HZ} Hz 以内。项目速度请使用「运动控制」。")
+
+    def zone_notice(self,values):
+        if not self.uses_selector:return ""
+        unusual=[f"{key}={hz} Hz" for key,hz in zip(ZONE_KEYS,values)
+                 if not MIN_HZ<=hz<=self.original_zone_limit(key)]
+        return ("原厂分区超出常用范围（"+"、".join(unusual)+"）。本次选档不使用这些值，切回原厂操作前请核对。\n"
+                if unusual else "")
 
     def input_notice(self):
         if not self.start_inputs:return ""
@@ -160,6 +191,9 @@ class Task:
         return notice+"\n"
 
     def confirmation(self):
+        if self.calibration_speed is not None:
+            return (f"四区原值 {' / '.join(map(str,self.zones))} Hz，临时统一为 {self.hz} Hz。\n"
+                    "停稳后核对并恢复四区和方向。通信或写入异常时可能保留临时设置。\n")
         if self.map_zones:
             names=('弯道','出弯','S3 / A','S2 / B')
             rows=[f"{key}  {name}    {old:,} → {new:,} Hz" if old!=new else
@@ -172,7 +206,8 @@ class Task:
                     "停稳后核对并恢复。若断线或恢复失败，临时参数可能保留。\n")
         if self.two_speed:
             entry,exit=track.gates(self.sign)
-            return (f"直线 {self.speed:g} mm/s（{self.hz} Hz），弯道 {self.curve_speed:g} mm/s（{self.curve_hz} Hz）。\n"
+            return (self.zone_notice(self.zones)+
+                    f"直线 {self.speed:g} mm/s（{self.hz} Hz），弯道 {self.curve_speed:g} mm/s（{self.curve_hz} Hz）。\n"
                     f"X{entry} 入弯，X{exit} 出弯。S2/S3 可切直线档。\n"
                     "请确认全环通行、设备侧独立限速、失联停车及最不利负载下的入弯减速距离已验证。\n")
         if self.ring:
@@ -203,7 +238,7 @@ class PLC:
         self.tid=100
         self.selector=None
 
-    def sample(self):
+    def sample(self, *, read_track=False):
         start=self.clock()
         cycle=ReadCycle(self.clock)
         stamp,t,d=snapshot(self.s,1,cycle)
@@ -225,7 +260,7 @@ class PLC:
             zones[f'D{addr}']=low+65536*high
         if not all(math.isfinite(v) for v in d.values()):
             raise ValueError("寄存器数值异常")
-        profile=cycle.read("起点选档状态",track.read_status,self.s) if self.selector else {}
+        profile=cycle.read("起点选档状态",track.read_status,self.s) if self.selector or read_track else {}
         return dict(pc_time=stamp,t_s=ts,x_time_s=tx,x_pc_time=xstamp,read_ms=(self.clock()-start)*1000,
                     d506_time_s=cycle.received['D506']-self.zero,D506_late=late_hz,
                     d506_late_time_s=cycle.received['D502–D513']-self.zero,
@@ -350,6 +385,7 @@ def speed_guard(r,task=None):
             continue
         if key!='D506':
             limit=task.original_zone_limit(key) if task else TRIAL_HZ
+            if task and task.uses_selector:limit=PLC_MAX_HZ
             if not 0<=r[key]<=limit:
                 raise RuntimeError(f"{key}={r[key]} 超出分区频率范围 0–{limit} Hz")
         if key=='D506' and r['M21']:
@@ -384,14 +420,69 @@ def check_stationary(r, start_inputs=None):
         raise RuntimeError("禁止启动 · "+"。".join(reasons))
 
 
+RESET_FAULTS=(3,8)
+
+
+def check_reset_snapshot(row, expected, *, released=False):
+    check_stationary(row)
+    if row['D0']!=3 or row['D1002'] or row['D2000']:
+        raise RuntimeError("未确认静止，请核实设备状态")
+    if any(row[k]!=expected[k] for k in ('D100','M500',*ZONE_KEYS,*ZONE_INPUTS)):
+        raise RuntimeError("位置、方向、输入或四区发生变化，请重新检查")
+    if released:
+        track.require_ready(row)
+    elif (row['track_state']!=track.FAULT or row['track_fault'] not in RESET_FAULTS or
+          any(row[k]!=expected[k] for k in ('track_state','track_fault','track_token','track_request'))):
+        raise RuntimeError("故障或任务与确认时不符，请重新检查")
+
+
+def reset_selector_fault(plc, expected, stop):
+    """One operator-confirmed maintenance pulse. Never write task or motion words."""
+    def inspect(released=False):
+        row=plc.sample(read_track=True)
+        check_reset_snapshot(row,expected,released=released)
+        # M1508 idle, M1509 blocked, M1510 pending, M1515 service reset.
+        flags=bits(plc.s,1,1508,8,14)
+        if flags[:3]!=[1,0,0] or flags[7]:
+            raise RuntimeError("PLC 未允许复位或维护位未释放，请现场核对")
+        return row['track_scan']
+
+    previous=inspect()
+    if stop.wait(.1):raise RuntimeError("已取消复位")
+    if inspect()==previous:
+        raise RuntimeError("PLC 扫描计数未更新，请检查 RUN 状态")
+    if stop.is_set():raise RuntimeError("已取消复位")
+
+    def pulse(active):
+        data=struct.pack('>BHH',5,1515,0xff00 if active else 0)
+        plc._exchange_write(data,data)
+
+    try:
+        try:
+            pulse(True)
+            plc.sleep(.09)
+            flags=bits(plc.s,1,1510,6,15)
+        finally:
+            pulse(False)
+        plc.sleep(.1)
+        first=inspect(released=True)
+        plc.sleep(.08)
+        if inspect(released=True)==first or not (flags[0] and flags[5]):
+            raise RuntimeError("未确认维护复位握手或 PLC 扫描更新")
+    except Exception as exc:
+        raise RuntimeError(f"复位结果未确认，请保持动力隔离，核对 M1515 和设备状态。{exc}") from exc
+
+
 def verify(r,task=None,*,applied=True):
-    # Before a single-segment write, validate the original low-speed settings.
-    speed_guard(r,task if applied or (task and task.ring) else None)
+    # Ordinary single segments cannot replace all four zones before starting.
+    speed_guard(r,task if applied or (task and (task.ring or task.map_zones)) else None)
     check_stationary(r,task.start_inputs if task else None)
-    if task and task.ring:
+    if task and (task.ring or task.map_zones):
         task.check_zones(tuple(r[k] for k in ZONE_KEYS),applied=applied)
-        if task.two_speed and (r['D0']!=3 or r['D1002'] or r['D2000']):
-            raise RuntimeError("双速任务未确认设备处于静止状态")
+        if (task.two_speed or task.map_zones) and (r['D0']!=3 or r['D1002'] or r['D2000']):
+            raise RuntimeError("未确认设备处于静止状态")
+        if task.calibration_speed is not None and task.checked_position is not None and r['D100']!=task.checked_position:
+            raise RuntimeError("校准起点位置已变化，请重新测量并预检")
         if task.uses_selector:
             if len(zone_inputs(r))>1:
                 raise RuntimeError("多个变速输入同时触发，请核对现场")
@@ -472,9 +563,10 @@ class Session:
         self.log[-1][-1]='已应答'
         return sent
 
-    def preflight(self):
+    def preflight(self,*,manual=False):
         first=None
-        for i in range(4):
+        rounds=2 if manual else 4
+        for i in range(rounds):
             r=self.get('预检')
             verify(r,self.task,applied=False)
             if first and any(r[k]!=first[k] for k in ('D100','M500',*ZONE_KEYS)):
@@ -487,7 +579,7 @@ class Session:
                 if any(first[k]!=r[k] for k in ('straight_limit','curve_limit','straight_guard')):
                     raise RuntimeError("双速 PLC 许可参数发生变化")
             first=r
-            if i<3:self.p.sleep(.08)
+            if i+1<rounds:self.p.sleep(.08)
         return r
 
     def request_stop(self):
@@ -601,16 +693,18 @@ class Session:
             raise RuntimeError("参数恢复校验失败")
         self.d504_restored="D504" in self.changed
 
-    def run(self):
+    def run(self, *, before_start=None):
         p,a=self.p,self.task
         a.__post_init__()
-        if a.ring and not a.zones:raise RuntimeError("环形任务缺少已确认的四区读数")
+        if (a.ring or a.map_zones) and not a.zones:raise RuntimeError("任务缺少已确认的四区读数")
+        if a.calibration_speed is not None and (a.start_inputs is None or a.checked_position is None):
+            raise RuntimeError("缺少校准起点预检读数")
         if self.selector and (a.start_inputs is None or a.checked_position is None):
             raise RuntimeError("起点选档缺少已确认的起点读数")
         r=self.preflight()
         if a.start_inputs is None and zone_inputs(r):
             raise RuntimeError("起点变速输入未经确认，请重新预检")
-        self.old={k:r[k] for k in ((*ZONE_KEYS,'M500') if a.ring else ('D502','M500'))}
+        self.old={k:r[k] for k in ((*ZONE_KEYS,'M500') if a.ring or a.map_zones else ('D502','M500'))}
         if a.map_zones and not self.save_original:
             raise RuntimeError("缺少四区写前备份，禁止启动")
         if self.save_original:self.save_original(self.old)
@@ -657,6 +751,8 @@ class Session:
             initial_pos=r['D100']
             if self.stop.is_set() or any(r[k]!=v for k,v in desired.items()):
                 raise RuntimeError("取消或参数回读不符")
+            if before_start is not None:
+                before_start()
             self.pending=True
             start=self.put('D1528',self.selector.token) if self.selector else self.put('M11',1)
             self.motion_start=start
@@ -683,7 +779,7 @@ class Session:
                     blocked.extend(zone_inputs(r,self.rows[-2]))
                 if blocked:
                     raise RuntimeError("联锁、现场停止或变速区触发 · "+"、".join(blocked))
-                if a.ring:
+                if a.ring or a.map_zones:
                     a.check_zones(tuple(r[k] for k in ZONE_KEYS),applied=True)
                 if r['M500']!=int(a.sign<0) or any(r[k]!=v for k,v in desired.items()):
                     raise RuntimeError("运动中频率或方向设置发生变化")
@@ -780,7 +876,7 @@ class Session:
                 self.result.update(straight_setpoint_mm_s=a.sign*a.hz/a.k,
                                    exit_input=self.exit_input,exit_seen=self.exit_seen,
                                    setpoint_seen=self.setpoint_seen)
-            if a.map_zones:
+            if a.map_zones and a.ring:
                 self.result.update(curve_setpoint_mm_s=a.curve_hz/a.k)
             if self.selector:
                 self.result.update(curve_setpoint_mm_s=a.curve_hz/a.k,track_events=end['track_events'])

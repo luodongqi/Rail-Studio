@@ -20,6 +20,15 @@ class RingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             replace(limit, curve_speed=100.01)
 
+    def test_selector_warns_about_unused_oem_speeds(self):
+        task = Task(800, 4, k=50, stop_by="distance", curve_speed=4.1,
+                    zones=(10498, 78740, 78740, 78740))
+        self.assertIn("D502=10498", task.confirmation())
+        with self.assertRaises(ValueError):
+            replace(task, map_zones=True)
+        with self.assertRaises(ValueError):
+            replace(task, zones=(10498, 157480, 78740, 78740))
+
     def test_units_and_count_limit(self):
         m = solve(PAIRS[2], "", 1, 20, time_unit="时")
         self.assertEqual((m.seconds, m.mm), (3600, 72000))

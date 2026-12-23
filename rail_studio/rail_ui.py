@@ -10,19 +10,22 @@ from pathlib import Path
 from queue import SimpleQueue
 from threading import Event,Thread
 from PySide6.QtCore import Qt,QTimer,QRectF,QPointF,QSize,QUrl,Signal,QSignalBlocker
-from PySide6.QtGui import QColor,QFont,QPainter,QPainterPath,QPen,QLinearGradient,QPixmap,QIcon,QDesktopServices
+from PySide6.QtGui import QColor,QFont,QPainter,QPainterPath,QPen,QLinearGradient,QPixmap,QIcon,QDesktopServices,QTransform
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication,QWidget,QLabel,QFrame,QPushButton,QVBoxLayout,
-    QHBoxLayout,QComboBox,QLineEdit,QMessageBox,QFileDialog,QButtonGroup,QScrollArea,QSizePolicy,QMenu)
-from rail_studio.console_rail import trial,export_files,ROOT,speed_summary
-from rail_studio.original_control import Task,PERIOD,ZONE_KEYS
+    QHBoxLayout,QComboBox,QLineEdit,QMessageBox,QFileDialog,QButtonGroup,QScrollArea,QSizePolicy,QMenu,QCheckBox)
+from rail_studio.console_rail import trial,export_files,ROOT,speed_summary,single_writer
+from rail_studio.joint import find_ready, JointError
+from rail_studio.original_control import Task,PERIOD,ZONE_KEYS,RESET_FAULTS,connect,reset_selector_fault
 from rail_studio.experiment import Move,enrich,SENSORS
 from rail_studio.limits import PAIRS,DISTANCE,SPEED,TIME,MAX_SEGMENT_MM,MAX_MM_S,MAX_CURVE_MM_S,MIN_HZ,max_command_hz,solve
 from rail_studio.calibration import Store, NOMINAL, check_k, write_json
 from rail_studio.calibration_ui import CalibrationDialog, HistoryDialog, confirm
 from rail_studio.zone_ui import SpeedDialog
-from rail_studio.track import SENSORS as TRACK_SENSORS
+from rail_studio.track import SENSORS as TRACK_SENSORS, FAULT, fault_message
 from rail_studio.diagnostic_ui import DiagnosticDialog
+from rail_studio.network import NetworkSession
+from rail_studio.network_ui import NetworkDialog
 from rail_studio.plc_link import IP, PORT, LinkError, read_limit_ms
 
 MAPPED = '原厂双速 · 四区映射'
@@ -239,6 +242,9 @@ class WallRail:
         self.left = self.rect.left() + self.radius
         self.span = w - h
 
+    def opposite(self, point):
+        return self.rect.center()*2 - point
+
     def project(self, point):
         # Store a fraction along the straight and a signed angle at either end.
         # Both stay fixed when the window changes size.
@@ -289,6 +295,8 @@ class WallRail:
 class TravelPlan(QWidget):
     """Motion preview with a manual wall-side position estimate."""
     marker_changed=Signal()
+    reverse_requested=Signal()
+    handle_rect = QRectF(-15,-10,30,20)
     def __init__(self):
         super().__init__()
         self.task=None
@@ -296,10 +304,10 @@ class TravelPlan(QWidget):
         self.setMinimumHeight(145)
         self.setMouseTracking(True)
         self.marker = None
-        self.dragging = False
+        self.drag_near = None
         self.tx_pin = icon('pin','white',16)
         self.marker_bar = QWidget()
-        self.marker_bar.setToolTip('手动标记靠墙平台，只有 PLC 起点选档模式会使用。拖动后须重新预检。')
+        self.marker_bar.setToolTip('拖动任一方框标记位置，右键单击方框切换方向。区间按靠墙平台显示。')
         row = box(self.marker_bar, gap=12)
         row.addStretch()
         self.marker_caption = label('手动估计 · 不改变起步速度', 'muted')
@@ -321,7 +329,7 @@ class TravelPlan(QWidget):
     def set_task(self, task):
         self.profile = task if isinstance(task, Move) else None
         self.task = task if isinstance(task, Task) else None
-        self.dragging = False
+        self.drag_near = None
         self.unsetCursor()
         ring = bool(self.task and self.task.ring)
         self.marker_bar.setVisible(ring)
@@ -340,7 +348,7 @@ class TravelPlan(QWidget):
         for widget in (self.marker_caption, self.marker_section, self.clear_mark):
             widget.setVisible(self.marker is not None)
         if self.marker is None:
-            self.marker_text.setText('未标记 · 弯道档起步    ·    点击上方轨道或拖动滑块')
+            self.marker_text.setText('未标记 · 弯道档起步    ·    点击轨道或拖动任一方框，右键方框换向')
         else:
             section, hint = WallRail.describe(self.marker, self.task)
             gear='直线档请求' if WallRail.on_straight(self.marker) else '弯道档起步'
@@ -352,33 +360,52 @@ class TravelPlan(QWidget):
     def wall_rail(self):
         return WallRail(self.width(), self.height())
 
-    def on_rail(self, point):
+    def handles(self, rail):
+        u, angle = self.marker or (.52, 0)
+        wall = rail.point(u, angle)
+        for near, center in ((False, wall), (True, rail.opposite(wall))):
+            transform = QTransform.fromTranslate(center.x(), center.y())
+            yield near, transform.rotate(degrees(angle) + (180 if near else 0))
+
+    def side_at(self, point, handles_only=False):
         rail = self.wall_rail()
-        return (rail.point(*rail.project(point)) - point).manhattanLength() <= 21
+        for near, transform in self.handles(rail):
+            if self.handle_rect.contains(transform.inverted()[0].map(point)):
+                return near
+        if handles_only:return None
+        near = point.y() > rail.rect.center().y()
+        if near:point = rail.opposite(point)
+        if (rail.point(*rail.project(point)) - point).manhattanLength() <= 21:
+            return near
 
     def mark_at(self, point):
-        self.marker = self.wall_rail().project(point)
+        rail = self.wall_rail()
+        self.marker = rail.project(rail.opposite(point) if self.drag_near else point)
         self.update_marker()
         self.marker_changed.emit()
 
     def mousePressEvent(self, event):
-        if (event.button() == Qt.LeftButton and self.task and self.task.ring
-                and self.on_rail(event.position())):
-            self.dragging = True
+        if not (self.task and self.task.ring):return
+        if event.button() == Qt.RightButton:
+            if self.side_at(event.position(), handles_only=True) is not None:
+                self.reverse_requested.emit()
+        elif event.button() == Qt.LeftButton:
+            self.drag_near = self.side_at(event.position())
+            if self.drag_near is None:return
             self.setCursor(Qt.ClosedHandCursor)
             self.mark_at(event.position())
 
     def mouseMoveEvent(self, event):
-        if self.dragging:
+        if self.drag_near is not None:
             self.mark_at(event.position())
         elif self.task and self.task.ring:
-            self.setCursor(Qt.OpenHandCursor if self.on_rail(event.position()) else Qt.ArrowCursor)
+            self.setCursor(Qt.OpenHandCursor if self.side_at(event.position()) is not None else Qt.ArrowCursor)
 
     def mouseReleaseEvent(self, event):
-        if self.dragging and event.button() == Qt.LeftButton:
-            self.dragging = False
+        if self.drag_near is not None and event.button() == Qt.LeftButton:
             self.mark_at(event.position())
-            self.setCursor(Qt.OpenHandCursor if self.on_rail(event.position()) else Qt.ArrowCursor)
+            self.drag_near = None
+            self.setCursor(Qt.OpenHandCursor if self.side_at(event.position()) is not None else Qt.ArrowCursor)
 
     def draw_transmitter(self,p,rail):
         # Fixed physical landmark on the near side, independent of travel direction.
@@ -428,7 +455,7 @@ class TravelPlan(QWidget):
             return
         if a.ring:
             rail = self.wall_rail()
-            x,y = rail.rect.center().toTuple()
+            y = rail.rect.center().y()
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(QColor(TEAL if a.two_speed else '#c5d8ed'),10))
             p.drawRoundedRect(rail.rect,rail.radius,rail.radius)
@@ -436,9 +463,6 @@ class TravelPlan(QWidget):
             p.drawLine(rail.point(0),rail.point(1))
             cy=rail.rect.bottom()
             p.drawLine(QPointF(rail.left,cy),QPointF(rail.left+rail.span,cy))
-            p.setPen(QPen(QColor(BLUE),3,Qt.SolidLine,Qt.RoundCap))
-            for dy in (-8,8):
-                p.drawLine(QPointF(x,cy),QPointF(x-a.sign*11,cy+dy))
             self.draw_transmitter(p,rail)
 
             for name, pin, u in rail.sensors:
@@ -450,19 +474,17 @@ class TravelPlan(QWidget):
                 p.drawEllipse(point,5,5)
 
             # The unmarked handle only shows direction. Orange indicates a manual mark.
-            u, angle = self.marker or (.52, 0)
-            p.save()
-            p.translate(rail.point(u, angle))
-            p.rotate(degrees(angle))
             marked = self.marker is not None
-            p.setPen(QPen(QColor('white' if marked else BLUE),2))
-            p.setBrush(QColor(AMBER if marked else 'white'))
-            p.drawRoundedRect(QRectF(-15,-10,30,20),6,6)
             p.setPen(QPen(QColor('white' if marked else BLUE),2,Qt.SolidLine,Qt.RoundCap))
-            p.drawLine(-7,0,7,0)
-            for dy in (-5,5):
-                p.drawLine(-7*a.sign,0,-a.sign,dy)
-            p.restore()
+            p.setBrush(QColor(AMBER if marked else 'white'))
+            for _, transform in self.handles(rail):
+                p.save()
+                p.setWorldTransform(transform, True)
+                p.drawRoundedRect(self.handle_rect,6,6)
+                p.drawLine(-7,0,7,0)
+                for dy in (-5,5):
+                    p.drawLine(-7*a.sign,0,-a.sign,dy)
+                p.restore()
             p.setPen(QColor(NAVY))
             direction='正向' if a.sign>0 else '反向'
             end='到距离停车' if a.stop_by=='distance' else '到时间停车'
@@ -526,6 +548,7 @@ class Studio(QWidget):
         area=QApplication.primaryScreen().availableGeometry()
         self.resize(min(area.width()-42,1440),min(area.height()-72,909))
         self.running=False;self.checked=None;self.folder=None;self.stop=Event()
+        self.check_folder=None
         self.queue=SimpleQueue();self.rows=deque(maxlen=2700);self.cursor=None
         self.visible=[];self.bounds=(0,10);self.old_units=('mm','mm/s');self.old_time='秒'
         self.mode='control'
@@ -577,6 +600,9 @@ class Studio(QWidget):
         self.read_info.setWordWrap(True)
         status.addWidget(self.link)
         status.addWidget(self.read_info,1)
+        self.network=NetworkSession()
+        self.network_button=button('导轨网络',self.open_network,'small')
+        status.addWidget(self.network_button)
         self.diagnostic=button('通信诊断',self.open_diagnostic,'small')
         status.addWidget(self.diagnostic)
         self.setup_plan(right)
@@ -784,6 +810,9 @@ class Studio(QWidget):
         side.addWidget(self.warning)
         self.check_button=button('检查设备',self.check_site,'check','chip',BLUE)
         side.addWidget(self.check_button)
+        self.joint_button=button('开始联合实验  ·  MATLAB',self.start_joint,'check','pulse',BLUE)
+        self.joint_button.setToolTip('先在 MATLAB 测速采集中点击「等待联合实验」。预检并确认后，先采集再自动运动。')
+        side.addWidget(self.joint_button)
         actions=box()
         self.go=button('',self.start,'primary','play','white')
         self.halt=button('请求停止',self.cancel,'stop','stop','white');self.halt.setEnabled(False)
@@ -818,6 +847,7 @@ class Studio(QWidget):
         layout.addLayout(values)
         self.plan=TravelPlan();layout.addWidget(self.plan,1)
         self.plan.marker_changed.connect(self.invalidate_marker)
+        self.plan.reverse_requested.connect(lambda: self.dirgroup.button(1-self.dirgroup.checkedId()).click())
         details=box()
         details.addWidget(badge('pulse'))
         self.plan_detail=label('','note');self.plan_detail.setWordWrap(True)
@@ -845,6 +875,28 @@ class Studio(QWidget):
                 raise OSError(str(ROOT))
         except OSError as exc:
             QMessageBox.warning(self,'无法打开记录目录',str(exc))
+
+    def open_network(self):
+        if self.running:return
+        self.checked=None
+        self.adopt.hide()
+        self.suggested_hz=None
+        self.sync_actions()
+        dialog=NetworkDialog(self,self.network)
+        dialog.exec()
+        if dialog.changed:self.plan.clear_marker()
+        self.network_button.setText('导轨网络 · 临时' if self.network.temporary else '导轨网络')
+        if self.link_state=='停机状态待核实':
+            dialog.deleteLater()
+            return
+        if dialog.changed:
+            self.last_read=None
+            if dialog.reading:
+                self.last_read=(dialog.reading['pc_time'][11:19],dialog.reading['read_ms'])
+            self.set_link('网络已验证' if dialog.reading else '尚未检查',MUTED)
+        self.message.setStyleSheet('')
+        self.message.setText('请核对网卡和现场位置，运动前重新检查设备。')
+        dialog.deleteLater()
 
     def open_diagnostic(self):
         if self.running:return
@@ -891,7 +943,6 @@ class Studio(QWidget):
         self.checked=None
         self.sync_actions()
         dialog=CalibrationDialog(self,self.store,k)
-        dialog.direction.setCurrentIndex(self.dirgroup.checkedId())
         accepted=dialog.exec()
         if dialog.last_read or dialog.site_error:
             self.plan.clear_marker()
@@ -949,6 +1000,8 @@ class Studio(QWidget):
         self.halt.setText('结束记录' if mode=='monitor' else '请求停止')
         self.halt.setVisible(not self.profile)
         self.check_button.setVisible(mode=='control')
+        self.joint_button.setVisible(mode=='control')
+        self.network_button.setVisible(not self.profile)
         self.diagnostic.setVisible(not self.profile)
         self.warning.setText(dict(profile='仅计算梯形规划，输入的是平均速度。',
                                   monitor='只读记录，结束监测不会停止电机。',
@@ -1006,6 +1059,7 @@ class Studio(QWidget):
                 self.plan_note.setText('本次可确认一次运动。请核对方向、行程和制停余量。' if seconds>0 else
                                        '以当前停稳位置为起点。方向按 PLC 定义，图中距离为沿轨行程。')
         self.go.setEnabled(ready)
+        self.joint_button.setEnabled(self.mode=='control' and ready)
 
     @property
     def stop_by(self):
@@ -1251,7 +1305,15 @@ class Studio(QWidget):
         if not self.running and not self.profile:
             self.launch(self.mode)
 
-    def launch(self,mode):
+    def start_joint(self):
+        if self.running or self.mode!='control':return
+        try:
+            joint=find_ready()
+        except (OSError, ValueError, KeyError, TypeError, JointError) as exc:
+            QMessageBox.warning(self,'未能连接 MATLAB 采集会话',str(exc));return
+        self.launch('control',joint=joint)
+
+    def launch(self,mode,*,joint=None):
         try:a=self.task()
         except (ValueError,OverflowError) as exc:
             QMessageBox.warning(self,'参数无效',str(exc));return
@@ -1292,9 +1354,12 @@ class Studio(QWidget):
             prompt=(f'{IP}  /  站号 1    ·    {direction}  {description}\n{a.input_notice()}{a.confirmation()}'
                     '请核实设备、方向、行程与制停余量。确认有人能独立停车，触摸屏及其他控制端无人同时操作。\n'
                     '断线可能持续运动。确定下发本次实机命令？')
+            if joint is not None:
+                prompt=joint.describe(a.seconds)+prompt
             if QMessageBox.warning(self,'实机运动确认',prompt,QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
             if self.checked is None or time.monotonic()-self.checked>120:
                 self.message.setText('预检已过期，请重新检查。');return
+        checked_at,check_folder=self.checked,self.check_folder
         self.checked=None;self.running=True;self.job=mode;self.stop.clear();self.k=a.k
         if mode=='control':self.plan.clear_marker()
         self.adopt.hide()
@@ -1306,28 +1371,52 @@ class Studio(QWidget):
         for w in self.locked_widgets():w.setEnabled(False)
         self.halt.setEnabled(mode!='check')
         self.message.setStyleSheet('')
-        self.message.setText('正在只读预检。通信超时最多重试三次，须连续四轮通过。' if mode=='check' else '准备中…')
+        self.message.setText('正在只读预检。通信超时最多重试三次，须连续两轮通过。' if mode=='check' else '准备中…')
         self.set_link('正在连接',BLUE)
+        if joint is not None:
+            self.set_link('等待示波器',BLUE)
+            self.message.setText('正在向 MATLAB 请求采集。点击「请求停止」可取消等待。')
         self.check_button.setText('正在预检…' if mode=='check' else '单次任务执行中')
         def run():
             try:
-                result=trial(mode,a,self.stop,self.queue.put)
+                if joint is None:
+                    result=trial(mode,a,self.stop,self.queue.put)
+                else:
+                    result=trial(mode,a,self.stop,self.queue.put,joint=joint,checked_at=checked_at)
+            except JointError as exc:
+                result=None,dict(error=str(exc))
             except LinkError as exc:
                 result=None,dict(error=str(exc),link_error=exc.kind)
             except Exception as exc:
                 text=f'任务或记录保存失败 · {exc}'
                 if mode=='control':text+='。请立即核实现场停机及参数。'
                 result=None,dict(error=text)
+            folder,detail=result
+            if joint is not None and joint.accepted is None:
+                try:joint.cancel_wait()
+                except OSError as exc:
+                    detail['error']+=f' · 未能通知 MATLAB 取消，请检查采集端：{exc}'
             self.queue.put(result)
+            if joint is not None and folder:
+                # The controller lock and socket are released. Do not delay the stop result.
+                try:
+                    dest=joint.archive(check_folder,folder,detail)
+                    text=f'联合日志已校验并归档至 {dest.parent.name}/rail_logs'
+                except Exception as exc:
+                    text=f'联合日志未归档：{exc} 原件保留在 {folder.name}。'
+                self.queue.put(dict(archive=text, folder=folder))
         Thread(target=run,daemon=False).start()
 
     def locked_widgets(self):
-        return (*self.nav.values(),self.tools,self.calibrate,self.form,self.plan,self.preset,self.diagnostic,
-                self.export,self.report,self.check_button,self.go)
+        return (*self.nav.values(),self.tools,self.calibrate,self.form,self.plan,self.preset,self.network_button,self.diagnostic,
+                self.export,self.report,self.check_button,self.go,self.joint_button)
 
     def cancel(self):
         self.stop.set()
         self.halt.setEnabled(False)
+        if self.job=='reset':
+            self.message.setText('请等待复位核验结束后再关闭。')
+            return
         self.message.setText('正在保存，不会停止电机。' if self.job=='monitor' else '已请求停止，请确认现场状态。')
 
     def complete(self,folder,info):
@@ -1341,6 +1430,12 @@ class Studio(QWidget):
         self.report.setEnabled(bool(folder and (folder/'index.html').exists()))
         self.export.setEnabled(bool(folder and self.rows and (folder/'samples.csv').is_file()))
         error=info.get('error','')
+        if mode=='reset':
+            self.set_link('复位未确认' if error else 'PLC 已就绪','#b52d3a' if error else TEAL)
+            self.message.setStyleSheet('color:#ba2939;font-weight:bold' if error else '')
+            self.message.setText(error or '手动复位成功，旧请求已清空。请核对方向、四区和起点，再点击「检查设备」。')
+            self.sync_actions()
+            return
         if mode=='control' and info.get('commands') and not info.get('stop_confirmed'):
             self.set_link('停机状态待核实','#b52d3a')
         elif info.get('link_error'):
@@ -1358,11 +1453,12 @@ class Studio(QWidget):
             if mode=='check':
                 text='预检未通过 · '+text
         elif mode=='check':
-            if not self.stop.is_set() and len(self.rows)==4 and 'checked_at' in info:
+            if not self.stop.is_set() and self.rows and 'checked_at' in info:
                 self.checked_zones=tuple(self.rows[-1][key] for key in ZONE_KEYS)
                 self.checked_inputs=info['checked_inputs']
                 self.checked_position=self.rows[-1]['D100']
                 self.checked=info['checked_at']
+                self.check_folder=folder
                 hz=self.checked_zones[1]
                 if self.running_task.ring and not self.running_task.two_speed and MIN_HZ<=hz<=max_command_hz(self.k) and hz!=self.running_task.hz:
                     self.suggested_hz=hz
@@ -1370,8 +1466,9 @@ class Studio(QWidget):
                     self.adopt.show()
                 count=len(info.get('retries',[]))
                 if count:self.set_link(f'通信重试 {count} 次后恢复','#a45213')
-                text=(f'通信重试 {count} 次后，四轮预检通过。此前通信有异常，请先排查。' if count else
+                text=(f'通信重试 {count} 次后，两轮预检通过。此前通信有异常，请先排查。' if count else
                       '预检通过。请复核运动计划。只读检查未测试写入或实际停车能力。')
+                text=self.running_task.zone_notice(self.checked_zones)+text
             else:
                 text='预检未完成，请重新检查。'
         elif mode=='monitor':
@@ -1385,9 +1482,66 @@ class Studio(QWidget):
             text+="\n"+speed_summary(v)
         if info.get('curve_trace') and info.get('stop_confirmed'):
             text+='\n'+info['curve_trace']['summary']
+        if folder and info.get('joint_session'):
+            text+='\n正在关联 MATLAB 采集目录并归档日志。'
         self.message.setStyleSheet('color:#ba2939;font-weight:bold' if error else '')
         self.message.setText(text)
         self.sync_actions()
+        if (mode=='check' and error and not self.stop.is_set() and self.rows
+                and self.rows[-1].get('track_state')==FAULT):
+            self.recovery_dialog(self.rows[-1])
+
+    def recovery_dialog(self,row):
+        request=row['track_request']
+        box=QMessageBox(self)
+        box.setWindowTitle('起点选档 · 故障处理')
+        box.setIcon(QMessageBox.Warning)
+        box.setText(fault_message(row))
+        detail=f"{IP}  ·  站号 1  ·  任务号 {request[5]}，心跳 {request[6]}，启动字 {request[8]}。\n\n"
+        reset=None
+        if row['track_fault'] in RESET_FAULTS:
+            detail+=("手动复位会写入并释放维护位 M1515，清除旧请求。不会启动或续跑。\n"
+                     "请先排查故障，确认现场符合下列条件。重新检查只读，不执行复位。")
+            attest=QCheckBox('我已确认导轨停稳、伺服动力已隔离、其他控制端已停止写入')
+            box.setCheckBox(attest)
+            reset=box.addButton('手动复位',QMessageBox.ActionRole)
+            reset.setEnabled(False)
+            attest.toggled.connect(reset.setEnabled)
+        else:
+            detail+='请独立确认停车、隔离动力并排除故障，由现场维护人员处理后再重新检查。'
+        box.setInformativeText(detail)
+        retry=box.addButton('重新检查（只读）',QMessageBox.AcceptRole)
+        cancel=box.addButton('返回',QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.exec()
+        if box.clickedButton() is retry:self.check_site()
+        elif reset is not None and box.clickedButton() is reset and attest.isChecked():
+            self.reset_fault(row)
+
+    def reset_fault(self,row):
+        if self.running:return
+        self.checked=None
+        self.check_folder=None
+        self.running=True
+        self.job='reset'
+        self.stop.clear()
+        self.plan.clear_marker()
+        for widget in self.locked_widgets():widget.setEnabled(False)
+        self.set_link('维护复位中',BLUE)
+        self.message.setStyleSheet('')
+        self.message.setText('正在复核静止、联锁和故障任务，随后执行维护复位。不会启动导轨。')
+        folder=self.folder
+        def run():
+            error=''
+            try:
+                with single_writer(ROOT):
+                    plc=connect()
+                    try:reset_selector_fault(plc,row,self.stop)
+                    finally:plc.s.close()
+            except Exception as exc:
+                error=str(exc) or type(exc).__name__
+            self.queue.put((folder,dict(error=error)))
+        Thread(target=run,daemon=False).start()
 
     def poll(self):
         dirty=False
@@ -1395,6 +1549,13 @@ class Studio(QWidget):
             item=self.queue.get()
             if isinstance(item,tuple):
                 self.complete(*item)
+            elif 'joint' in item:
+                if not self.stop.is_set():self.message.setText(item['joint'])
+            elif 'archive' in item:
+                if self.folder==item['folder'] and not self.running:
+                    text=self.message.text().removesuffix('\n正在关联 MATLAB 采集目录并归档日志。')
+                    self.message.setText(text+'\n'+item['archive'])
+                self.joint_button.setToolTip(item['archive'])
             elif 'issue' in item:
                 self.issue=item['issue']
                 self.message.setStyleSheet('color:#ba2939;font-weight:bold')
@@ -1442,6 +1603,12 @@ class Studio(QWidget):
     def closeEvent(self,e):
         if self.running:self.cancel();e.ignore()
         else:
+            try:self.network.restore()
+            except (RuntimeError,OSError) as exc:
+                QMessageBox.warning(self,'临时地址尚未确认移除',str(exc))
+                if self.network.temporary:
+                    e.ignore()
+                    return
             self.save_motion()
             e.accept()
 

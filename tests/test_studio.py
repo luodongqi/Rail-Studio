@@ -33,6 +33,8 @@ class StudioTest(unittest.TestCase):
         w=self.w
         self.assertEqual(w.mode,'control')
         self.assertFalse(w.go.isEnabled())
+        self.assertTrue(w.joint_button.isVisible())
+        self.assertFalse(w.joint_button.isEnabled())
         self.assertEqual(w.plan.task,ui.Task(200,10))
         w.select('profile')
         self.app.processEvents()
@@ -40,6 +42,26 @@ class StudioTest(unittest.TestCase):
         self.assertFalse(w.rows)
         self.assertFalse(w.report.isEnabled())
         self.assertFalse(w.go.isVisible())
+        self.assertFalse(w.joint_button.isVisible())
+        self.assertFalse(w.network_button.isVisible())
+
+    def test_network_setup_requires_idle_and_revokes_preflight(self):
+        w=self.w
+        w.checked=time.monotonic()
+        w.sync_actions()
+        self.assertTrue(w.go.isEnabled())
+        self.assertTrue(w.joint_button.isEnabled())
+        self.assertIn(w.joint_button,w.locked_widgets())
+        self.assertIn(w.network_button,w.locked_widgets())
+        with patch.object(ui.NetworkDialog,'scan'), patch.object(ui.NetworkDialog,'exec',return_value=0) as opened:
+            w.network_button.click()
+            self.assertIsNone(w.checked)
+            self.assertFalse(w.go.isEnabled())
+            self.assertFalse(w.joint_button.isEnabled())
+            w.running=True
+            try:w.open_network()
+            finally:w.running=False
+            opened.assert_called_once()
 
     def test_reopen_motion_form_without_position_or_permission(self):
         w=self.w
@@ -97,6 +119,28 @@ class StudioTest(unittest.TestCase):
             self.assertEqual(dlg.call_count,2)
             self.assertFalse(self.w.running)
 
+    def test_manual_reset_requires_explicit_confirmation(self):
+        # Fault snapshot from 2026-12-22 20:40:06. No PLC connection.
+        row=dict(track_phase='故障',track_fault=3,track_request=(5249,0,210,0,0,5427,914,2,5427))
+        states=[]
+        def inspect():
+            box=ui.QApplication.activeModalWidget()
+            try:
+                button=next(b for b in box.buttons() if b.text()=='手动复位')
+                states.append(box.defaultButton().text())
+                states.append(button.isEnabled())
+                box.checkBox().click()
+                states.append(button.isEnabled())
+                box.checkBox().click()
+                states.append(button.isEnabled())
+            finally:
+                box.reject()
+        ui.QTimer.singleShot(0,inspect)
+        self.w.recovery_dialog(row)
+        self.assertEqual(states,['返回',False,True,False])
+        self.assertFalse(self.w.running)
+        self.assertFalse(self.w.go.isEnabled())
+
     def test_overspeed_after_unit_change_blocks_preflight(self):
         w=self.w
         w.preset.setCurrentText('3000 mm / 1 s')
@@ -143,10 +187,19 @@ class StudioTest(unittest.TestCase):
         self.assertFalse(ui.WallRail.on_straight((0,-.5)))
         self.assertIn('向左先到 S2 / X4',p.marker_text.text())
         self.assertEqual(w.task(),task)
-        w.dirgroup.button(1).click()
+        near=rail.opposite(rail.point(.53)).toPoint()
+        w.checked=time.monotonic()
+        QTest.mouseClick(p,ui.Qt.RightButton,pos=near)
+        self.assertIsNone(w.checked)
         self.assertIn('向右先到 S3 / X3',p.marker_text.text())
         w.strategy.setCurrentText(ui.FOUR_ZONE)
         self.assertIn('S3 / X3（A 区）',p.marker_text.text())
+        QTest.mousePress(p,ui.Qt.LeftButton,pos=near)
+        bend=rail.point(0,-.8)
+        QTest.mouseRelease(p,ui.Qt.LeftButton,pos=rail.opposite(bend).toPoint())
+        self.assertLess((rail.point(*p.marker)-bend).manhattanLength(),2)
+        QTest.mouseClick(p,ui.Qt.RightButton,pos=bend.toPoint())
+        self.assertEqual(w.task().sign,1)
         w.route.setCurrentIndex(0)
         self.assertIsNone(p.marker)
 

@@ -40,6 +40,7 @@ class Sample:
     target_mm: float | None = None  # Signed, validation only.
     before_reset: int | None = None
     run: str = ""
+    goal_mm: float | None = None   # Absolute instrument reading, also kept for calibration.
 
     def __post_init__(self):
         if self.source not in SOURCES or not isinstance(self.run, str):
@@ -55,9 +56,14 @@ class Sample:
             raise ValueError("脉冲变化为零或疑似计数溢出")
         if not all(number(v) for v in (self.first_mm, self.last_mm)) or not 0 < self.distance < math.inf:
             raise ValueError("请输入两个不同的有限读数，单位为 mm")
+        if self.goal_mm is not None:
+            if not number(self.goal_mm) or (self.goal_mm-self.first_mm)*(self.last_mm-self.first_mm) <= 0:
+                raise ValueError("实测读数变化与目标方向不符")
         if self.target_mm is not None:
             if not number(self.target_mm) or self.target_mm * self.pulses <= 0:
                 raise ValueError("验收目标须非零且方向与脉冲一致")
+            if self.goal_mm is not None and not math.isclose(abs(self.target_mm), abs(self.goal_mm-self.first_mm)):
+                raise ValueError("目标位置与验收位移不符")
         else:
             check_k(self.pulses / self.mm)
 
@@ -74,6 +80,11 @@ class Sample:
         # A rangefinder at the opposite end reads decreasing distances.
         return math.copysign(self.distance, self.pulses)
 
+    def prediction(self, k):
+        # Older records lack the planned instrument position.
+        goal = self.goal_mm if self.goal_mm is not None else self.last_mm
+        return self.first_mm + math.copysign(self.pulses/k, goal-self.first_mm)
+
     def row(self):
         return {"用途": "标定" if self.target_mm is None else "验收",
                 "起始脉冲": self.start, "结束脉冲": self.end, "实测位移mm": self.mm,
@@ -81,31 +92,36 @@ class Sample:
                 "期间无清零或溢出": "是", "备注": self.source,
                 "起点读数mm": self.first_mm, "终点读数mm": self.last_mm,
                 "自动启动前D100": "" if self.before_reset is None else self.before_reset,
-                "记录": self.run}
+                "记录": self.run, "目标位置mm": "" if self.goal_mm is None else self.goal_mm}
 
 
 class Result:
     """Only calibration rows determine k. Check both motion and scale on fresh rows."""
-    def __init__(self, samples, tolerance=10.0):
+    def __init__(self, samples, tolerance=10.0, *, fixed_k=None):
         if not number(tolerance) or tolerance <= 0:
             raise ValueError("验收容差须为有限正数，单位为 mm")
         self.tolerance = tolerance
         self.samples = tuple(samples)
         self.fit = [s for s in self.samples if s.target_mm is None]
         self.tests = [s for s in self.samples if s.target_mm is not None]
-        if not self.fit or self.fit + self.tests != list(self.samples):
+        if fixed_k is not None:
+            check_k(fixed_k)
+            if self.fit or not self.tests:
+                raise ValueError("固定系数验证只能包含验收数据")
+        elif not self.fit or self.fit + self.tests != list(self.samples):
             raise ValueError("先采集标定数据，再独立验收")
         if len({s.source for s in self.samples}) != 1:
             raise ValueError("不同来源不能混用")
         runs = [s.run for s in self.samples if s.run]
         if len(set(runs)) != len(runs):
             raise ValueError("每次运动只能使用一次")
-        self.source = self.fit[0].source
-        k, checks = evaluate(s.row() for s in self.samples)
+        self.source = self.samples[0].source
+        k, checks = evaluate((s.row() for s in self.samples), fixed_k=fixed_k)
         self.k = check_k(k)
         self.max_error = max((abs(row[2]) for row in checks), default=None)
         self.mean_error = sum(abs(row[2]) for row in checks)/len(checks) if checks else None
         self.max_residual = max((abs(row[3]) for row in checks), default=None)
+        self.mean_residual = sum(abs(row[3]) for row in checks)/len(checks) if checks else None
         self.passed = bool(checks) and max(self.max_error, self.max_residual) <= tolerance
         self.forward, self.reverse = [
             evaluate(s.row() for s in group)[0] if group else None
@@ -122,7 +138,12 @@ class Result:
         with Path(path).open("w", encoding="utf-8-sig", newline="") as f:
             for i, s in enumerate(self.samples):
                 row = s.row()
-                row.update({"拟合系数pulse/mm": self.k, "估算位移mm": s.pulses/self.k,
+                row.update({"拟合系数pulse/mm": self.k if self.fit else "",
+                            "固定系数pulse/mm": "" if self.fit else self.k,
+                            "预测位置mm": s.prediction(self.k),
+                            "实测位置减预测mm": s.last_mm - s.prediction(self.k),
+                            "实测位置减目标mm": "" if s.goal_mm is None else s.last_mm - s.goal_mm,
+                            "估算位移mm": s.pulses/self.k,
                             "实测减估算mm": s.mm - s.pulses/self.k,
                             "实测减目标mm": "" if s.target_mm is None else s.mm - s.target_mm,
                             "验收容差mm": self.tolerance,
@@ -210,7 +231,7 @@ class Store:
         return active
 
     def save(self, result):
-        if not result.passed:
+        if not result.fit or not result.passed:
             raise ValueError("只可应用验收通过的实测数据")
         now = datetime.now().astimezone()
         key = now.strftime("%Y%m%d_%H%M%S_") + uuid4().hex[:12]

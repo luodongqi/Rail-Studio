@@ -27,21 +27,27 @@ IF FirstCycle THEN
     RsError := 0;
     WasPanelRun := PanelRun;
     WasReset := ServiceReset;
+    ResetPending := FALSE;
     IF NOT RsEmpty THEN RsError := 8; RsState := 7; END_IF;
 END_IF;
 
-(* Local service reset only after standstill. No automatic restart. *)
-IF ((RsState = 7) OR (RsState = 6)) AND ServiceReset AND NOT WasReset AND RsIdle
-    AND NOT RsBlocked AND NOT PauseKey THEN
+(* Require a complete local press/release while stopped. Never resume the old job. *)
+IF ((RsState <> 7) AND (RsState <> 6)) OR NOT RsIdle OR RsBlocked OR PauseKey THEN
+    ResetPending := FALSE;
+ELSIF ServiceReset AND NOT WasReset THEN
+    ResetPending := TRUE;
+ELSIF ResetPending AND NOT ServiceReset THEN
+    ResetPending := FALSE;
     ReqFast := 0; ReqSlow := 0; ReqDir := 0; ReqId := 0;
     ReqBeat := 0; ReqGear := 0; ReqGo := 0;
+    LastBeat := 0; LastGo := 0;
     RsError := 0;
     RsState := 1;
     RsEmpty := TRUE;
 END_IF;
 WasReset := ServiceReset;
 
-IF ((RsState = 6) OR (RsState = 2)) AND RsEmpty AND RsIdle
+IF ((RsState = 6) OR (RsState = 2)) AND RsEmpty AND RsIdle AND NOT ServiceReset
     AND NOT RsBlocked AND NOT PauseKey THEN
     RsState := 1;
 END_IF;

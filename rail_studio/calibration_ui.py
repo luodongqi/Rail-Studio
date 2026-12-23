@@ -1,23 +1,27 @@
 """Qt workflow for measuring, verifying and restoring the pulse scale."""
+import json
 import math
+import re
 import time
 from dataclasses import replace
 from queue import SimpleQueue
 from threading import Event, Thread
 from uuid import uuid4
 
-from PySide6.QtCore import Qt, QTimer, QRectF, QPointF
+from PySide6.QtCore import Qt, QTimer, QRectF, QPointF, QSignalBlocker
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
     QHeaderView, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
-    QScrollArea, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from rail_studio.calibration import NOMINAL, MANUAL, WATCH, CONTROL, Sample, Result
+from rail_studio.calibration import MANUAL, WATCH, CONTROL, Sample, Result, write_json
 from rail_studio.calibration_capture import Counts, capture
 from rail_studio.console_rail import trial
+from rail_studio.limits import TRIAL_DISTANCE_MM, CALIBRATION_SPEEDS, CALIBRATION_ENABLED
 from rail_studio.original_control import Task
+from rail_studio.plc_link import IP
 
 
 def label(text="", kind="", wrap=True):
@@ -98,7 +102,8 @@ def confirm(parent, title, text):
 
 
 def export_csv(parent, result):
-    name, _ = QFileDialog.getSaveFileName(parent, "导出校准报告", result.source+"-标定与验收.csv",
+    title = "标定与验收" if result.fit else "独立验证"
+    name, _ = QFileDialog.getSaveFileName(parent, "导出校准报告", result.source+"-"+title+".csv",
                                           "CSV 文件 (*.csv)")
     if name:
         try:
@@ -167,7 +172,7 @@ class Measurements(QWidget):
 
     def display(self, result):
         self.plot.result = result
-        self.plot.setVisible(bool(result))
+        self.plot.setVisible(bool(result and result.fit))
         self.plot.update()
         self.listing.setRowCount(0)
         self.conclusion.setVisible(False)
@@ -176,12 +181,15 @@ class Measurements(QWidget):
             return
         r = result
         self.summary.setText(f"标定 {len(r.fit)} 次   ·   拟合 {fmt(r.k)} pulse/mm"
-                             f"      正向 {fmt(r.forward)}    反向 {fmt(r.reverse)}")
+                             f"      正向 {fmt(r.forward)}    反向 {fmt(r.reverse)}" if r.fit else
+                             f"独立验证 {len(r.tests)} 次   ·   固定 {fmt(r.k)} pulse/mm")
         for s in r.samples:
             test = s.target_mm is not None
             diff = s.mm - (s.target_mm if test else s.pulses/r.k)
             hint = (f"读数 {s.first_mm:g} → {s.last_mm:g} mm\nD100  {s.start} → {s.end}"
                     f"\n实测减估算 {s.mm-s.pulses/r.k:+.4f} mm")
+            if s.goal_mm is not None:
+                hint += f"\n目标位置 {s.goal_mm:g} mm，预测位置 {s.prediction(r.k):g} mm"
             if s.before_reset is not None:
                 hint += f"\n自动启动前 D100  {s.before_reset}"
             add_row(self.listing, ["验收" if test else "标定", f"{s.pulses:+d}", f"{s.mm:+.3f}",
@@ -259,432 +267,592 @@ class HistoryDialog(QDialog):
             self.accept()
 
 
+def positions(text, scale):
+    """Positions in the instrument's coordinate system, converted to mm."""
+    if not text.strip():
+        return []
+    parts = re.split(r"\s*[,，、;；]\s*|\s+", text.strip())
+    try:
+        values = [float(part)*scale for part in parts]
+    except ValueError:
+        raise ValueError("目标位置请用逗号或空格分隔，不能留空。") from None
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("目标位置须为有限数。")
+    return values
+
+
+def reading(edit, scale):
+    try:
+        value = float(edit.text()) * scale
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value):
+        raise ValueError("请填写有效的位置读数。")
+    return value
+
+
 class CalibrationDialog(QDialog):
     def __init__(self, parent, store, current):
         super().__init__(parent)
         self.store, self.current = store, current
         self.active = store.load()
+        self.verifying = False
+        self.candidate = None  # Completed fit held fixed throughout its independent check.
         self.samples = []
-        self.stage = 0
-        self.result = self.pending = self.checked = self.busy = None
-        self.checked_inputs = ()
+        self.result = self.pending = self.busy = None
         self.last_read = None
         self.site_error = False
         self.events = SimpleQueue()
         self.stop = Event()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
+
         self.setWindowTitle("距离校准  /  Rail Studio")
         self.setObjectName("window")
-        self.resize(min(940, self.screen().availableGeometry().width()-40),
-                    min(766, self.screen().availableGeometry().height()-60))
-        self.setMinimumSize(745, 490)
+        self.resize(min(850, self.screen().availableGeometry().width()-40),
+                    min(610, self.screen().availableGeometry().height()-60))
+        self.setMinimumWidth(715)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
-        self.steps = [label(name, "title", False) for name in ("1  采集标定", "2  独立验证", "3  复核应用")]
-        line(layout, self.steps[0], self.steps[1], self.steps[2], None,
-             label(f"当前 {fmt(current)}   /   默认 {NOMINAL} pulse/mm", "muted", False))
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
+        layout.setSpacing(10)
+        self.fit_button = action("标定", lambda: self.switch(False))
+        self.verify_button = action("验证", lambda: self.switch(True))
+        for button in (self.fit_button, self.verify_button):
+            button.setCheckable(True)
+            button.setMinimumWidth(90)
+        self.scale_label = label("", "note", False)
+        self.more = action("高级设置", self.toggle_options)
+        self.more.setCheckable(True)
+        line(layout, self.fit_button, self.verify_button, self.scale_label, None, self.more)
+
         surface = QFrame()
         surface.setObjectName("card")
-        scroll.setWidget(surface)
-        layout.addWidget(scroll, 1)
+        layout.addWidget(surface, 1)
         body = QVBoxLayout(surface)
         body.setContentsMargins(14, 12, 14, 12)
-        body.setSpacing(8)
-        self.form = QWidget()
-        body.addWidget(self.form)
-        form = QVBoxLayout(self.form)
-        form.setContentsMargins(0, 0, 0, 0)
-        form.setSpacing(8)
+        body.setSpacing(10)
+        self.options = QWidget()
+        row = QHBoxLayout(self.options)
+        row.setContentsMargins(0, 0, 0, 0)
         self.source = combo((CONTROL, WATCH, MANUAL))
-        self.direction = combo(["正向  →", "←  反向"])
-        self.axis = combo(["正向时读数增大", "正向时读数减小"])
-        self.geometry_box = field("测距方向", self.axis)
-        self.tol = QLineEdit("10")
-        self.tolerance_box = field("验收容差 ±mm", self.tol)
-        options = line(form, field("数据来源", self.source), field("运动方向", self.direction),
-                       self.geometry_box, self.tolerance_box)
-        for i in range(4):
-            options.setStretch(i, 1)
-        self.help = label("", "info")
-        form.addWidget(self.help)
-        self.motion = QWidget()
-        motion = QHBoxLayout(self.motion)
-        motion.setContentsMargins(0, 0, 0, 0)
-        self.distance = QLineEdit("200")
-        self.speed = QLineEdit("20")
-        self.lead = QLineEdit("0.05")
-        self.speed_box = field("速度 mm/s", self.speed)
-        self.lead_box = field("提前停车 s", self.lead)
-        self.plan = label("", "muted")
-        for w in (field("目标距离 mm", self.distance), self.speed_box, self.lead_box, self.plan):
-            motion.addWidget(w, 1)
-        form.addWidget(self.motion)
-        self.first, self.last = QLineEdit(), QLineEdit()
-        self.start, self.end = QLineEdit(), QLineEdit()
-        self.readings = QWidget()
-        edits = QHBoxLayout(self.readings)
-        edits.setContentsMargins(0, 0, 0, 0)
+        self.axis = combo(["正向读数增大", "正向读数减小"])
         self.unit = combo(("mm", "cm"))
-        self.scale_mm = 1
-        edits.addWidget(field("读数单位", self.unit))
-        for w, title in [(self.first, "起点读数"), (self.last, "终点读数"),
-                         (self.start, "有效起始脉冲"), (self.end, "停稳后脉冲")]:
-            edits.addWidget(field(title, w), 1)
-        form.addWidget(self.readings)
-        self.read_hint = label("", "note")
-        form.addWidget(self.read_hint)
-        self.attest = QCheckBox()
-        form.addWidget(self.attest)
-        self.check = action("只读预检", lambda: self.launch(True))
-        self.acquire = action("采集", self.launch)
-        self.discard = action("放弃本段", self.reset_entry)
-        self.add = action("添加样本", self.add_sample, "primary")
-        self.tip = label("", "status", False)
-        line(form, self.tip, None, self.check, self.acquire, self.discard, self.add)
-        self.measure = Measurements()
-        body.addWidget(self.measure, 1)
-        self.review = label("", "info")
-        body.addWidget(self.review)
-        self.undo = action("撤销末次", self.undo_last)
-        self.export = action("导出 CSV", self.save_csv)
-        line(body, label("标定偏差按脉冲估算值计算，验收偏差按目标计算。悬停查看起止值。", "muted", False),
-             None, self.undo, self.export)
+        self.speed = QComboBox()
+        for v in CALIBRATION_SPEEDS:
+            enabled = v in CALIBRATION_ENABLED
+            self.speed.addItem(f"{v}" if enabled else f"{v} · 待验证", v)
+            self.speed.model().item(self.speed.count()-1).setEnabled(enabled)
+        self.lead = QLineEdit("0.05")
+        self.tol = QLineEdit("10")
+        self.speed_box = field("速度上限 mm/s", self.speed)
+        self.lead_box = field("提前停车 s", self.lead)
+        self.tol_box = field("容差 ±mm", self.tol)
+        for box in (field("数据来源", self.source), field("测距方向", self.axis),
+                    field("位置单位", self.unit), self.speed_box, self.lead_box, self.tol_box):
+            row.addWidget(box)
+        body.addWidget(self.options)
+        self.options.hide()
+        self.preferences = store.root/"calibration_readings.json"
+        try:
+            prefs = json.loads(self.preferences.read_text(encoding="utf-8"))
+            if prefs["unit"] in ("mm", "cm") and type(prefs["decreasing"]) is bool:
+                self.unit.setCurrentText(prefs["unit"])
+                self.axis.setCurrentIndex(int(prefs["decreasing"]))
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        self.scale_mm = 10 if self.unit.currentText() == "cm" else 1
+
+        self.first = QLineEdit()
+        self.targets = QLineEdit()
+        self.first.setMaximumWidth(170)
+        self.first_title = label("", "note", False)
+        self.targets_title = label("", "note", False)
+        line(body, self.first_title, self.first, self.targets_title, self.targets).setStretch(3, 1)
+        self.listing = table([""]*6)
+        self.listing.verticalHeader().setDefaultSectionSize(34)
+        self.listing.setSelectionMode(QAbstractItemView.NoSelection)
+        self.listing.setFocusPolicy(Qt.NoFocus)
+        body.addWidget(self.listing, 1)
+        self.summary = label("", "info")
+        body.addWidget(self.summary)
+
+        self.manual = QWidget()
+        row = QHBoxLayout(self.manual)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.start, self.end = QLineEdit(), QLineEdit()
+        self.attest = QCheckBox("已核对读数，计数连续且无清零、溢出")
+        row.addWidget(field("有效起始脉冲", self.start))
+        row.addWidget(field("停稳后脉冲", self.end))
+        row.addWidget(self.attest)
+        body.addWidget(self.manual)
+
+        self.progress = label("", "title")
+        self.last_title = label("", "note", False)
+        self.last = QLineEdit()
+        self.last.setMaximumWidth(145)
+        self.discard = action("放弃本段", self.discard_entry)
+        self.add = action("确认停稳并记录", self.add_sample, "primary")
+        self.acquire = action("运动至下一位置", self.launch, "primary")
+        self.abort = action("请求停止", self.cancel, "stop")
+        line(layout, self.progress, self.last_title, self.last, self.discard,
+             self.add, self.acquire, self.abort).setStretch(0, 1)
         self.status = label("", "status")
-        self.status.setMinimumHeight(32)
-        self.abort = action("停止", self.cancel, "stop")
-        line(layout, self.status, self.abort)
-        self.back = action("上一步", self.previous)
-        self.next = action("进入验证", self.advance, "primary")
+        self.status.setMinimumHeight(23)
+        layout.addWidget(self.status)
         self.close_button = action("关闭", self.reject)
-        line(layout, self.close_button, None, self.back, self.next)
+        self.restart = action("新一组", self.new_group)
+        self.undo = action("更正末次", self.undo_last)
+        self.details = action("结果详情", self.show_details)
+        self.export = action("导出 CSV", self.save_csv)
+        self.next = action("验证新系数", self.advance, "primary")
+        line(layout, self.close_button, self.restart, self.undo, None, self.details, self.export, self.next)
+
         self.source.currentIndexChanged.connect(self.change_source)
-        for w in (self.speed, self.distance, self.lead):
-            w.textChanged.connect(self.preview)
-        self.direction.currentIndexChanged.connect(self.preview)
-        self.axis.currentIndexChanged.connect(self.preview)
+        self.axis.currentIndexChanged.connect(self.save_preferences)
         self.unit.currentIndexChanged.connect(self.convert_readings)
-        self.first.textChanged.connect(self.preview)
-        self.last.textChanged.connect(self.preview)
-        self.tol.textChanged.connect(self.render)
-        self.countdown = QTimer(self)
-        self.countdown.timeout.connect(self.update_check)
-        self.countdown.start(500)
-        self.change_source()
+        self.speed.currentIndexChanged.connect(self.render)
+        for edit in (self.first, self.targets, self.lead, self.tol):
+            edit.textChanged.connect(self.render)
+        self.last.returnPressed.connect(self.add_sample)
+        self.render()
 
     @property
     def mode(self):
         return self.source.currentText()
 
     @property
-    def sign(self):
-        return 1 if self.direction.currentIndex() == 0 else -1
+    def k(self):
+        return self.candidate.k if self.candidate else self.current
+
+    @property
+    def axis_sign(self):
+        return -1 if self.axis.currentIndex() else 1
 
     def message(self, text, error=False):
         self.status.setStyleSheet("color:#b33426;font-weight:bold" if error else "color:#28567a")
         self.status.setText(text)
 
-    def change_source(self):
-        self.checked = None
-        self.message("直线段可沿运动方向固定测距仪。弯道请读取沿轨刻度，弦长不能直接用作弧长。")
-        self.reset_entry()
+    def toggle_options(self):
+        self.options.setVisible(self.more.isChecked())
+        self.render()
 
-    def reset_entry(self):
+    def save_preferences(self):
+        self.render()
+        try:
+            write_json(self.preferences, {"unit": self.unit.currentText(), "decreasing": self.axis_sign < 0})
+        except OSError as exc:
+            self.message(f"测距设置仅本次有效，未能保存。{exc}", True)
+
+    def convert_readings(self):
+        new_scale = 10 if self.unit.currentText() == "cm" else 1
+        try:
+            goals = positions(self.targets.text(), self.scale_mm)
+            values = [(w, reading(w, self.scale_mm)) for w in (self.first, self.last) if w.text().strip()]
+        except ValueError as exc:
+            with QSignalBlocker(self.unit):
+                self.unit.setCurrentText("mm" if self.scale_mm == 1 else "cm")
+            self.message(str(exc), True)
+            return
+        self.scale_mm = new_scale
+        for edit, value in values:
+            edit.setText(self.display(value))
+        self.set_goals(goals)
+        self.save_preferences()
+
+    def display(self, mm):
+        return f"{mm/self.scale_mm:.12g}"
+
+    def set_goals(self, goals):
+        self.targets.setText(", ".join(self.display(v) for v in goals))
+
+    def change_source(self):
+        self.clear_entry()
+        self.render()
+
+    def clear_entry(self):
         self.pending = None
-        self.checked = None
         self.attest.setChecked(False)
-        for w in (self.first, self.last, self.start, self.end):
-            w.clear()
+        for edit in (self.last, self.start, self.end):
+            edit.clear()
+
+    def discard_entry(self):
+        self.clear_entry()
+        self.first.clear()
+        self.render()
+        self.message("本段已放弃。请重新测量当前位置。")
+
+    def switch(self, verifying):
+        if self.busy or self.pending or verifying == self.verifying:
+            self.render()
+            return
+        if verifying and self.samples:
+            if self.targets.text().strip():
+                self.render()
+                self.message("请先完成本组标定，或清空剩余目标。", True)
+                return
+            self.candidate = self.result
+            self.samples = []
+        elif not verifying:
+            if self.samples and not confirm(self, "返回标定", "将清除本组验证读数，返回标定？"):
+                self.render()
+                return
+            self.samples = list(self.candidate.fit) if self.candidate else []
+            self.candidate = None
+        self.verifying = verifying
+        self.result = Result(self.samples) if self.samples else None
+        self.clear_entry()
+        self.render()
+
+    def new_group(self):
+        if self.samples or self.candidate:
+            if not confirm(self, "新一组", "将清除本次标定和验证读数，重新开始？"):
+                return
+        if self.candidate:
+            self.verifying = False
+        self.samples = []
+        self.candidate = self.result = None
+        self.first.clear()
+        self.targets.clear()
+        self.clear_entry()
         self.render()
 
     def target(self):
-        d = float(self.distance.text())
-        if not math.isfinite(d) or d <= 0:
-            raise ValueError("请填写正的目标距离")
-        return self.sign*d
-
-    def scale(self):
-        return self.result.k if self.stage else self.current
+        first = reading(self.first, self.scale_mm)
+        goals = positions(self.targets.text(), self.scale_mm)
+        if not goals:
+            raise ValueError("请填写目标位置。")
+        d = (goals[0] - first) * self.axis_sign
+        if not math.isfinite(d) or not d:
+            raise ValueError("下一目标须与当前位置不同。")
+        return d
 
     def task(self):
         d = self.target()
-        v = float(self.speed.text())
-        if not math.isfinite(v) or v <= 0:
-            raise ValueError("请输入有效速度")
-        task = Task(d, abs(d)/v, self.scale(), float(self.lead.text()))
-        task.check_calibration()
-        return task
+        if abs(d) > TRIAL_DISTANCE_MM:
+            raise ValueError(f"本段超过校准上限 {TRIAL_DISTANCE_MM} mm，请调整下一目标。")
+        v = self.speed.currentData()
+        try:
+            lead = float(self.lead.text())
+        except ValueError:
+            raise ValueError("请在高级设置中核对提前停车时间。") from None
+        seconds = max(1., abs(d)/v)
+        if seconds > 120:
+            raise ValueError("本段超过 120 s，请调整下一目标或速度。")
+        return Task(d, seconds, self.k, lead, map_zones=True, calibration_speed=v)
 
-    def convert_readings(self):
-        factor = 10 if self.unit.currentText() == "cm" else 1
-        old, self.scale_mm = self.scale_mm, factor
-        for edit in (self.first, self.last):
-            if edit.text():
-                try:
-                    edit.setText(f"{float(edit.text())*old/factor:.12g}")
-                except ValueError:
-                    edit.clear()
-        self.preview()
-
-    def reading_mm(self, edit):
-        value = float(edit.text()) * self.scale_mm
-        if not math.isfinite(value):
-            raise ValueError("请输入有效的测距读数")
+    def tolerance(self):
+        if not self.verifying:
+            return 10.
+        try:
+            value = float(self.tol.text())
+        except ValueError:
+            value = math.nan
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("请在高级设置中填写有效的正数容差。")
         return value
 
-    def update_check(self):
-        if self.mode != CONTROL or self.busy:
-            return
-        if self.checked is not None and not self.prechecked():
-            self.checked = None
-            self.message("预检已过期，请重新检查设备。", True)
-        ready = self.checked is not None
-        self.acquire.setEnabled(ready)
-        self.check.setText("只读预检" if not ready else
-                           f"预检有效 {math.ceil(120-time.monotonic()+self.checked)} s  /  重新检查")
-
-    def preview(self):
-        direction = "正向" if self.sign > 0 else "反向"
-        increasing = (self.sign > 0) == (self.axis.currentIndex() == 0)
-        change = "增大" if increasing else "减小"
-        hint = f"本次{direction}，测距读数应{change}。"
-        if self.first.text() and self.last.text():
-            try:
-                diff = self.reading_mm(self.last) - self.reading_mm(self.first)
-                hint += f"  实测行程 {abs(diff):.6g} mm。" if diff and (diff>0)==increasing else "  请核对读数与方向。"
-            except ValueError:
-                hint += "  请填写完整数字。"
-        self.read_hint.setText(hint)
-        try:
-            if self.mode == CONTROL:
-                task = self.task()
-                self.plan.setText(f"{task.seconds:.3g} s   ·   {task.hz} Hz\n计划 {task.sign*task.target:+d} 脉冲")
-            elif self.stage:
-                self.plan.setText(f"按拟合值预计 {round(self.target()*self.scale()):+d} 脉冲")
-        except (ValueError, OverflowError):
-            self.plan.setText("请核对运动参数")
-
     def render(self):
-        mode, stage = self.mode, self.stage
-        pending = self.pending is not None
+        mode = self.mode
         running = bool(self.busy)
-        auto = mode == CONTROL
-        for i, w in enumerate(self.steps):
-            color, bg = ("#fff", "#245fe1") if i == stage else (
-                ("#007970", "#dcf5ef") if i < stage else ("#657790", "#e6ecf4"))
-            w.setStyleSheet(f"color:{color};background:{bg};border-radius:7px;padding:6px 10px")
-        self.form.setVisible(stage < 2)
-        self.form.setEnabled(not running)
-        self.source.setEnabled(not self.samples and not pending)
-        self.tolerance_box.setVisible(stage == 1)
-        self.tol.setEnabled(not pending and not any(s.target_mm is not None for s in self.samples))
-        self.motion.setVisible(auto or stage == 1)
-        self.motion.setEnabled(not pending)
-        self.direction.setEnabled(not pending)
-        self.axis.setEnabled(not pending)
-        self.speed_box.setVisible(auto)
-        self.lead_box.setVisible(auto)
-        self.unit.setEnabled(not pending)
-        self.first.setReadOnly(pending)
-        self.last.setEnabled(pending or mode == MANUAL)
-        for w in (self.start, self.end):
-            w.setReadOnly(mode != MANUAL)
-        self.attest.setVisible(mode == MANUAL or pending)
-        self.attest.setText(("本次为独立验收。" if stage else "") +
-            ("已核对方向与沿轨位移，所填区间内计数连续且无清零、溢出。" if mode == MANUAL else
-             "已确认现场停稳，起止读数对应本段运动，计数有效。"))
-        self.help.setText({
-            MANUAL: "录入实测起止读数与有符号 D100。自动启动清零时，有效起始脉冲填 0。每行对应一段独立运动。",
-            WATCH: "仅采集，不发运动指令。填起点读数并开始采集，等提示起点已锁定后用触摸屏运行一段，停稳后填终点。",
-            CONTROL: "低速校准限 1,000 mm、50 mm/s。先填起点并只读预检。确认运动后将写入 PLC。断线可能持续运动，须能独立停车。",
-        }[mode] + (" 验收须另走一段，使用拟合系数，目标误差与换算误差都要在容差内。" if stage else ""))
-        self.check.setVisible(mode == CONTROL and not pending)
-        self.acquire.setVisible(mode != MANUAL and not pending)
-        self.acquire.setEnabled(mode != CONTROL or self.prechecked())
-        self.acquire.setText({WATCH:"开始只读采集", CONTROL:"确认实机运动"}.get(mode, ""))
-        self.acquire.setStyleSheet("QPushButton:enabled {background:#a53030;color:white}" if mode == CONTROL else
-                                   "background:#245fe1;color:white")
-        self.update_check()
-        self.add.setVisible(mode == MANUAL or pending)
-        self.discard.setVisible(pending)
+        locked = running or self.pending is not None
+        manual = mode == MANUAL
+        recording = manual or self.pending is not None
+        unit = self.unit.currentText()
+        self.fit_button.setChecked(not self.verifying)
+        self.verify_button.setChecked(self.verifying)
+        self.scale_label.setText(("验证新系数" if self.candidate else "验证当前系数") +
+                                 f"  {fmt(self.k)} pulse/mm" if self.verifying else "")
+        self.more.setText(f"{self.axis.currentText()}   ·   高级设置 " + ("▴" if self.more.isChecked() else "▾"))
+        for w in (self.fit_button, self.verify_button, self.options, self.more, self.restart):
+            w.setEnabled(not locked)
+        self.source.setEnabled(not self.samples and not self.candidate)
+        self.axis.setEnabled(not self.samples and not self.candidate)
+        self.speed_box.setVisible(mode == CONTROL)
+        self.lead_box.setVisible(mode == CONTROL)
+        self.tol_box.setVisible(self.verifying)
+        self.tol.setEnabled(not self.samples)
+        self.first.setReadOnly(locked)
+        self.targets.setReadOnly(locked)
+        self.first_title.setText(f"当前位置 ({unit})")
+        self.targets_title.setText(("剩余目标" if self.samples else "目标位置") + f" ({unit})")
+        self.targets.setPlaceholderText("可留空，按实测位置标定" if manual and not self.verifying else
+                                        "按顺序输入，用逗号或空格分隔")
+        self.manual.setVisible(manual)
+        self.close_button.setEnabled(not running)
+        done = bool(self.samples) and not self.targets.text().strip() and not locked
+        self.acquire.setVisible(not recording and not running and not done)
+        self.acquire.setText("运动至下一位置" if mode == CONTROL else "开始只读采集")
         self.abort.setVisible(running)
         self.abort.setEnabled(not self.stop.is_set())
-        self.abort.setText("请求停止" if self.busy == CONTROL else "取消采集")
-        self.close_button.setEnabled(not running)
-        self.back.setVisible(stage > 0)
-        self.review.setVisible(stage == 2)
-        self.undo.setVisible(stage != 2)
-        self.undo.setEnabled(bool(self.samples) and (not stage or self.samples[-1].target_mm is not None)
-                             and not running and not pending)
-        self.back.setEnabled(not pending and not running)
-        self.next.setText(("进入独立验证", "复核结果", "保存并应用")[stage])
-        self.next.setEnabled(False)
-        valid = True
-        try:
-            self.result = Result(self.samples, float(self.tol.text()) if stage else 10.) if self.samples else None
-        except (ValueError, OverflowError):
-            valid = False
-        self.tip.setText("请输入有效的正数容差" if not valid else
-                         "停稳后请填写终点读数" if pending else
-                         "验收超差，请核对数据" if stage and self.result.tests and not self.result.passed else
-                         "先做一次独立验证" if stage and not self.result.tests else
-                         "可继续采样，或进入下一步" if self.samples else "采集第一段")
-        self.export.setEnabled(bool(self.samples) and valid and not running)
-        self.measure.display(self.result)
-        if self.result:
-            r = self.result
-            self.next.setEnabled(valid and not running and not pending and (not stage or r.passed))
-            if stage == 2:
-                self.review.setText(f"{mode}   ·   {fmt(self.current)} → {fmt(r.k)} pulse/mm"
-                                    f"   ·   变化 {(r.k/self.current-1)*100:+.3f}%\n保存后即刻应用，重启自动加载。")
-        self.preview()
+        self.abort.setText({CONTROL: "请求停止", WATCH: "取消采集"}.get(self.busy, "取消预检"))
+        self.last_title.setText(f"实测位置 ({unit})")
+        for w in (self.last_title, self.last, self.add):
+            w.setVisible(recording)
+        self.add.setText("记录读数" if manual else "确认停稳并记录")
+        self.discard.setVisible(self.pending is not None)
+        self.undo.setVisible(bool(self.samples) and not locked)
+        self.restart.setVisible(bool(self.samples or self.candidate))
+        for w in (self.details, self.export):
+            w.setVisible(bool(self.result or self.candidate) and not running)
+        self.next.setVisible(done and (not self.verifying or bool(self.candidate)))
+        self.next.setText("保存并应用" if self.verifying else "验证新系数")
+        self.next.setEnabled(done and (not self.verifying or bool(self.candidate and self.result.passed)))
 
-    def remember(self, s):
-        items = self.samples + [s]
-        result = Result(items, float(self.tol.text()) if self.stage else 10.)
-        self.samples = items
-        self.reset_entry()
-        self.message(f"已加入第 {len(items)} 段   ·   D100 {s.start} → {s.end}   ·   "
-                     f"实测位移 {s.mm:+.3f} mm"
-                     + ("   ·   验收超差，请核对数据或重新标定" if self.stage and not result.passed else ""),
-                     self.stage and not result.passed)
+        self.show_summary(done)
+        self.preview(done)
+
+    def preview(self, done):
+        try:
+            goals = positions(self.targets.text(), self.scale_mm)
+        except ValueError as exc:
+            self.show_rows([])
+            self.progress.setText("请检查目标位置")
+            self.acquire.setEnabled(False)
+            self.message(str(exc), True)
+            return
+        self.show_rows(goals)
+        n = len(self.samples)
+        self.progress.setText(f"第 {n+1} / {n+len(goals)} 段" if goals else
+                              f"已完成 {n} 段" if n else "准备采集")
+        self.acquire.setEnabled(False)
+        if self.busy:
+            return
+        if self.pending:
+            self.message("请核对现场已停稳，填入本段实测位置。确认后不会自动运动。")
+        elif self.mode == MANUAL and not goals and not self.verifying:
+            self.message("手动录入沿轨读数和有符号脉冲。自动启动清零时，起始脉冲填 0。")
+        elif not goals or not self.first.text().strip():
+            self.message("可追加目标位置继续采集。" if done else
+                         "请填写停稳后的当前位置和验证目标。验证读数不参与拟合。" if self.verifying else
+                         "请填写停稳后的当前位置和目标位置，每次只走一段。")
+        else:
+            try:
+                self.tolerance()
+                d = self.target()
+                direction = "正向" if d > 0 else "反向"
+                unit = self.unit.currentText()
+                self.progress.setText(f"第 {n+1} / {n+len(goals)} 段   ·   {direction}至 {self.display(goals[0])} {unit}")
+                if self.mode == CONTROL:
+                    self.task()
+                self.acquire.setEnabled(True)
+                self.message({CONTROL: f"本段 {abs(d):g} mm，点击后先预检，确认后运动。仅限直线，须能独立停车。",
+                              WATCH: "仅采集，不发运动指令。起点锁定后用触摸屏运行一段并停车。",
+                              MANUAL: "请核对本段读数与有符号脉冲。"}[self.mode])
+            except (ValueError, OverflowError) as exc:
+                self.message(str(exc), True)
+
+    def show_rows(self, goals):
+        w = self.listing
+        unit = self.unit.currentText()
+        w.setHorizontalHeaderLabels([f"目标位置 ({unit})", f"实测位置 ({unit})", f"预测位置 ({unit})",
+                                     "预测误差 (mm)", "到位误差 (mm)", "状态"])
+        w.setColumnHidden(2, not self.verifying)
+        w.setColumnHidden(3, not self.verifying)
+        w.setRowCount(0)
+        for s in self.samples:
+            error = None if s.goal_mm is None else s.last_mm-s.goal_mm
+            predicted = s.prediction(self.k)
+            residual = s.last_mm-predicted
+            state = "已记录"
+            if self.verifying:
+                state = "通过" if max(abs(error), abs(residual)) <= self.result.tolerance else "超差"
+            add_row(w, ["—" if s.goal_mm is None else self.display(s.goal_mm), self.display(s.last_mm),
+                        self.display(predicted), f"{residual:+.3f}", "—" if error is None else f"{error:+.3f}", state],
+                    f"本段起点 {self.display(s.first_mm)} {unit}，误差为实测读数减预测或目标读数。")
+            w.item(w.rowCount()-1, 5).setForeground(QColor("#b33426" if state == "超差" else "#007970"))
+        if not goals:
+            w.scrollToBottom()
+            return
+        state = "待录入" if self.pending or self.mode == MANUAL else "待采集" if self.mode == WATCH else "待运动"
+        if self.busy:
+            state = {"预检": "预检中", CONTROL: "运动中", WATCH: "采集中"}[self.busy]
+        for i, goal in enumerate(goals):
+            add_row(w, [self.display(goal), "—", "—", "—", "—", "等待" if i else state])
+        for col in range(w.columnCount()):
+            item = w.item(len(self.samples), col)
+            item.setBackground(QColor("#e7f0ff"))
+            item.setForeground(QColor("#1557bd"))
+        w.scrollToItem(w.item(len(self.samples), 0))
+
+    def show_summary(self, done):
+        self.summary.hide()
+        if not self.result:
+            return
+        r = self.result
+        if self.verifying:
+            state = "超差" if not r.passed else "通过" if done else f"已测 {len(self.samples)} 段"
+            text = (f"{state}（±{r.tolerance:g} mm）   "
+                    f"预测误差  平均 {r.mean_residual:.3f} / 最大 {r.max_residual:.3f} mm    "
+                    f"到位误差  平均 {r.mean_error:.3f} / 最大 {r.max_error:.3f} mm  ·  均为绝对值")
+        elif done:
+            text = (f"当前 {fmt(self.current)}   →   新系数 {fmt(r.k)} pulse/mm"
+                    f"    变化 {(r.k/self.current-1)*100:+.3f}%    独立验证通过后可应用")
+            if r.warnings:
+                text += "\n" + "、".join(r.warnings[:2]) + "，请核对读数。"
+        else:
+            return
+        self.summary.setText(text)
+        self.summary.show()
+
+    def analyze(self, samples):
+        prior = self.candidate.samples if self.candidate else ()
+        fixed = self.current if self.verifying and not self.candidate else None
+        return Result((*prior, *samples), self.tolerance(), fixed_k=fixed)
 
     def add_sample(self):
-        if self.busy or self.stage == 2:
+        if self.busy or (self.mode != MANUAL and not self.pending):
             return
         try:
-            if not self.attest.isChecked():
-                raise ValueError("请先勾选计数与读数确认")
+            first = reading(self.first, self.scale_mm)
+            last = reading(self.last, self.scale_mm)
+            goals = positions(self.targets.text(), self.scale_mm)
             if self.mode == MANUAL:
-                counts = Counts(int(self.start.text()), int(self.end.text()), None, uuid4().hex)
+                if not self.attest.isChecked():
+                    raise ValueError("请先确认读数与计数连续性。")
+                try:
+                    counts = Counts(int(self.start.text()), int(self.end.text()), None, uuid4().hex)
+                except ValueError:
+                    raise ValueError("脉冲计数须为整数。") from None
             else:
                 counts = self.pending
-                if counts is None:
-                    raise ValueError("请先采集脉冲")
-            first, last = self.reading_mm(self.first), self.reading_mm(self.last)
-            if (counts.end-counts.start)*self.sign <= 0:
-                raise ValueError("脉冲差与所选运动方向不符")
-            if (last-first)*self.sign*(1 if not self.axis.currentIndex() else -1) <= 0:
-                raise ValueError("读数变化与方向不符，请检查测距方向和读数")
-            self.remember(Sample(self.mode, counts.start, counts.end, first, last,
-                                 self.target() if self.stage else None, counts.before_reset, counts.run))
+            d = self.target() if goals or self.verifying or self.mode != MANUAL else (last-first)*self.axis_sign
+            if (counts.end-counts.start)*d <= 0:
+                raise ValueError("脉冲与运动方向不符，请核对测距方向。")
+            if (last-first)*self.axis_sign*d <= 0:
+                raise ValueError("实测位置与运动方向不符，请核对读数。")
+            sample = Sample(self.mode, counts.start, counts.end, first, last,
+                            d if self.verifying else None, counts.before_reset, counts.run,
+                            goals[0] if goals else None)
+            result = self.analyze([*self.samples, sample])
         except (ValueError, OverflowError) as exc:
-            self.invalid(exc)
-
-    def invalid(self, exc):
-        text = str(exc)
-        if "float" in text or "int()" in text:
-            text = "请填写完整数字，核对读数单位。脉冲计数须为整数。"
-        self.message(text, True)
+            self.message(str(exc), True)
+            return
+        self.samples.append(sample)
+        self.result = result
+        self.clear_entry()
+        self.set_goals(goals[1:])
+        self.first.setText(self.display(last))
+        self.render()
+        if not self.targets.text().strip():
+            self.targets.setFocus()
 
     def undo_last(self):
-        if self.samples and not self.busy and self.pending is None:
-            if self.stage and self.samples[-1].target_mm is None:
-                self.previous()
-                return
-            self.samples.pop()
-            self.reset_entry()
-            self.message("已撤销末次样本。")
-
-    def previous(self):
-        if self.busy or self.pending or not self.stage:
+        if not self.samples or self.busy or self.pending:
             return
-        if self.stage == 1 and self.result.tests:
-            if not confirm(self, "返回标定", "重新拟合后须重新验收。清除本组验收样本并返回？"):
-                return
-            self.samples = list(self.result.fit)
-        self.stage -= 1
-        self.reset_entry()
-        self.message("已返回上一步。")
+        try:
+            goals = positions(self.targets.text(), self.scale_mm)
+        except ValueError as exc:
+            self.message(str(exc), True)
+            return
+        s = self.samples.pop()
+        self.result = self.analyze(self.samples) if self.samples else None
+        if s.goal_mm is not None:
+            goals.insert(0, s.goal_mm)
+        self.set_goals(goals)
+        self.first.setText(self.display(s.first_mm))
+        self.last.setText(self.display(s.last_mm))
+        if self.mode == MANUAL:
+            self.start.setText(str(s.start))
+            self.end.setText(str(s.end))
+            self.attest.setChecked(False)
+        else:
+            self.pending = Counts(s.start, s.end, s.before_reset, s.run)
+        self.render()
+        self.last.setFocus()
+        self.last.selectAll()
 
     def advance(self):
-        if not self.next.isEnabled() or self.busy or self.pending:
+        if self.busy or self.pending or not self.samples or self.targets.text().strip():
             return
-        if self.stage < 2:
-            self.stage += 1
-            self.reset_entry()
-            self.message("请另做一次运动。可更改距离或方向，验收数据不参与拟合。"
-                         if self.stage == 1 else "请核对拟合结果及各段偏差。")
-        else:
-            r = self.result
-            warning = "\n请先检查上方一致性提示。" if r.warnings else ""
-            if confirm(self, "应用校准结果", f"保存本组实测记录并应用 {fmt(r.k)} pulse/mm？"
-                       f"\n该值会影响下次运动的目标脉冲、速度换算和停车阈值。{warning}"):
-                try:
-                    self.store.save(r)
-                except (OSError, ValueError) as exc:
-                    self.message("保存失败，原设置未变。"+str(exc), True)
-                    return
-                self.accept()
+        if not self.verifying:
+            self.switch(True)
+            self.targets.setFocus()
+            return
+        r = self.result
+        if not self.candidate or not r.passed:
+            return
+        warning = "\n" + "、".join(r.warnings[:2]) if r.warnings else ""
+        if not confirm(self, "应用校准结果",
+                       f"保存本组实测记录并应用 {fmt(self.current)} → {fmt(r.k)} pulse/mm？\n"
+                       f"该值会影响下次运动的目标脉冲、速度换算和停车阈值。{warning}"):
+            return
+        try:
+            self.store.save(r)
+        except (OSError, ValueError) as exc:
+            self.message("保存失败，原设置未变。"+str(exc), True)
+            return
+        self.accept()
+
+    def show_details(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("测量详情 · 位移及偏差按导轨正方向计")
+        dialog.resize(815, 420)
+        layout = QVBoxLayout(dialog)
+        measure = Measurements()
+        layout.addWidget(measure)
+        measure.display(self.result or self.candidate)
+        line(layout, None, action("关闭", dialog.accept))
+        dialog.exec()
+        dialog.deleteLater()
 
     def save_csv(self):
-        if self.result:
-            export_csv(self, self.result)
+        export_csv(self, self.result or self.candidate)
 
-    def prechecked(self):
-        return self.checked is not None and time.monotonic()-self.checked <= 120
-
-    def launch(self, preflight=False):
-        if self.busy or self.pending or self.mode == MANUAL or self.stage == 2:
+    def launch(self):
+        if self.busy or self.pending or self.mode == MANUAL:
             return
-        mode, sign = self.mode, self.sign
-        task = None
         try:
-            if self.stage:
-                self.target()
-                Result(self.samples, float(self.tol.text()))
-            if mode == CONTROL:
-                task = self.task()
-            if mode in (WATCH, CONTROL):
-                if not self.first.text().strip():
-                    raise ValueError("请先输入起点读数")
-                self.reading_mm(self.first)
+            self.tolerance()
+            if self.mode == CONTROL:
+                if self.active.warning:
+                    raise ValueError(self.active.warning)
+                self.run_job("预检", self.task())
+            else:
+                self.run_job(WATCH, None, 1 if self.target() > 0 else -1)
         except (ValueError, OverflowError) as exc:
-            self.invalid(exc)
-            return
-        if mode == CONTROL:
-            if self.active.warning:
-                self.message(self.active.warning, True)
-                return
-            if not preflight:
-                if not self.prechecked():
-                    self.message("请先完成只读预检，两分钟内可确认一次运动。", True)
-                    return
-                task = replace(task, start_inputs=self.checked_inputs)
-                if not confirm(self, "校准 · 确认实机运动",
-                    f"192.168.1.5 / 站号 1    {self.direction.currentText()}    {task.mm:+g} mm    {task.seconds:g} s\n"
-                    f"起点 {self.first.text()} {self.unit.currentText()}    {self.read_hint.text()}\n"
-                    f"{fmt(task.k)} pulse/mm    {task.hz} Hz    提前停车 {task.lead:g} s\n"
-                    f"{task.input_notice()}"
-                    "会临时写 D502、M500 并触发 M11、M12。断线可能持续运动。\n"
-                    "确认方向、行程、速度及制停余量，现场有人能独立停车，无人同时操作触摸屏。下发本次指令？"):
-                    return
-                if not self.prechecked():
-                    self.message("预检已过期，请重新检查。", True)
-                    return
-        elif preflight:
-            return
-        self.checked = None
-        self.busy = "预检" if preflight else mode
+            self.message(str(exc), True)
+
+    def run_job(self, job, task, sign=None):
+        self.busy = job
         self.stop.clear()
         self.render()
-        self.message("正在执行只读预检…" if preflight else "正在准备采集…")
+        self.message("正在执行只读预检…" if job == "预检" else "正在准备采集…")
+
         def run():
             try:
-                if preflight:
+                if job == "预检":
                     _, info = trial("check", task, self.stop, self.events.put)
                     if info["error"]:
                         raise RuntimeError(info["error"])
-                    value = info["checked_at"], info["checked_inputs"]
+                    value = info["checked_at"], replace(task, start_inputs=info["checked_inputs"],
+                        zones=info["checked_zones"], checked_position=info["checked_position"])
                 else:
-                    value = capture(mode, task, sign, self.stop, self.events.put)
+                    value = capture(job, task, sign, self.stop, self.events.put)
                 self.events.put((value, ""))
             except Exception as exc:
                 self.events.put((None, str(exc) or type(exc).__name__))
         self.timer.start(40)
         Thread(target=run, daemon=False).start()
+
+    def confirm_move(self, checked, task):
+        # Keep the inputs locked until this one preflight has been consumed.
+        unit = self.unit.currentText()
+        goal = positions(self.targets.text(), self.scale_mm)[0]
+        direction = "正向" if task.sign > 0 else "反向"
+        approved = time.monotonic()-checked <= 120 and confirm(self, "距离校准 · 确认本段实机运动",
+            f"第 {len(self.samples)+1} 段    {self.first.text()} → {self.display(goal)} {unit}"
+            f"    {self.axis.currentText()}\n"
+            f"{direction} {abs(task.mm):g} mm    {task.speed:g} mm/s    提前停车 {task.lead:g} s\n"
+            f"{task.input_notice()}{task.confirmation()}"
+            f"{IP} / 站号 1    涉及 D502、D504、D510、D512、M500 和 M11、M12。断线可能持续运动。\n"
+            "请确认直线行程与制停余量，现场有人能独立停车，无人同时操作触摸屏。仅执行这一段？")
+        if self.stop.is_set() or time.monotonic()-checked > 120 or not approved:
+            self.busy = None
+            self.render()
+            self.message("预检已过期，请重新发起本段运动。" if time.monotonic()-checked > 120 else
+                         "已取消，未发出运动指令。")
+            return
+        self.run_job(CONTROL, task, task.sign)
 
     def poll(self):
         while not self.events.empty():
@@ -695,32 +863,27 @@ class CalibrationDialog(QDialog):
                 else:
                     self.last_read = item["pc_time"][11:19], item["read_ms"]
                     if not self.stop.is_set():
-                        self.message(f"{item['phase']}    ·    D100  {item['D100']:+d} pulse    ·    {item['read_ms']:.1f} ms / 轮"
-                                     + ("    ·    取消采集不会停止电机" if self.busy == WATCH else ""))
+                        self.message(item["phase"] + ("  ·  取消采集不会停止电机" if self.busy == WATCH else ""))
                 continue
             value, error = item
             self.timer.stop()
-            job, self.busy = self.busy, None
+            job = self.busy
             self.site_error = bool(error)
-            self.render()
+            if job == "预检" and not error and not self.stop.is_set():
+                self.confirm_move(*value)
+                return
+            self.busy = None
             if error or self.stop.is_set():
                 if job in (WATCH, CONTROL):
                     self.first.clear()
-                extra = {WATCH:"仅结束记录，不会停止电机。", CONTROL:"请立即核对现场停机及参数。"}
+                extra = {"预检": "未发出运动指令。", WATCH: "仅结束记录，不会停止电机。",
+                         CONTROL: "请立即核对现场停机及参数。"}
+                self.render()
                 self.message((error or "已取消")+"  "+extra.get(job, ""), True)
-            elif job == "预检":
-                self.checked, self.checked_inputs = value
-                self.message("只读预检通过，2 分钟内可确认一次实机运动。")
-                self.update_check()
             else:
-                self.pending = counts = value
-                self.start.setText(str(counts.start))
-                self.end.setText(str(counts.end))
+                self.pending = value
                 self.render()
                 self.last.setFocus()
-                self.message(f"脉冲变化 {counts.end-counts.start:+d}。请确认停稳后输入终点读数。"
-                             + (f"自动启动前 D100 为 {counts.before_reset}，按零起算。"
-                                if counts.before_reset is not None else ""))
             return
 
     def cancel(self):
@@ -733,7 +896,7 @@ class CalibrationDialog(QDialog):
         if self.busy:
             self.cancel()
             return
-        if self.samples or self.pending:
-            if not confirm(self, "放弃校准", "关闭后本次未保存的校准数据将丢失。确定关闭？"):
+        if self.samples or self.pending or self.candidate:
+            if not confirm(self, "关闭距离校准", "关闭后本次未保存的读数将丢失。确定关闭？"):
                 return
         super().reject()

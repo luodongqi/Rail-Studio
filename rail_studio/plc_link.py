@@ -11,6 +11,9 @@ READ_LIMIT_MS = 300
 PREFLIGHT_READ_LIMIT_MS = 400
 CONTROL_TIMEOUT = READ_LIMIT_MS / 1000
 CONNECT_TIMEOUT = 1.6
+# While the Qt session owns a temporary address, unplugging that interface
+# must not silently redirect the next PLC connection through Wi-Fi.
+temporary_source = None
 
 
 class LinkError(ConnectionError):
@@ -23,9 +26,11 @@ class SlowRead(RuntimeError):
     """A complete poll exceeded the deadline without an observed interlock."""
 
 
-def open_socket(timeout=CONTROL_TIMEOUT):
+def open_socket(timeout=CONTROL_TIMEOUT, *, source=None):
     try:
-        sock = socket.create_connection((IP, PORT), timeout=CONNECT_TIMEOUT)
+        source = source or temporary_source
+        local = (source, 0) if source else None
+        sock = socket.create_connection((IP, PORT), timeout=CONNECT_TIMEOUT, source_address=local)
     except TimeoutError as exc:
         raise LinkError("连接超时", f"{IP}:{PORT} 未在 {CONNECT_TIMEOUT*1000:g} ms 内建立 TCP 连接。") from exc
     except ConnectionRefusedError as exc:

@@ -17,7 +17,7 @@ FirstCycle SM402 AxisBusy SM460 ServoAlarm X1 EStop X2 AtA X3 AtB X4 AtLeft X5 A
 HomeKey M10 PanelRun M11 PauseKey M12 PanelStop M13 InMotion M21 JogPlus M50 JogMinus M51
 Direction M500 Shuttle M501 LegacyRun M1500 SkipLegacyZones M1501 RsWatch M1502
 BeatExpired M1503 HoldManual M1504 WasPanelRun M1505 ServiceReset M1515 WasReset M1506
-RsEmpty M1507 RsIdle M1508 RsBlocked M1509""",
+RsEmpty M1507 RsIdle M1508 RsBlocked M1509 ResetPending M1510""",
     "INT": """
 ScanCounter SR408 MotorRpm D1000 RsId D1500 RsSignature D1501 RsVersion D1502 RsState D1503
 RsToken D1504 RsDir D1505 RsSensor D1510 RsCount D1511 RsError D1512 RsScan D1513

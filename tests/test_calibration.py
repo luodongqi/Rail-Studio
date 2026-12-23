@@ -64,6 +64,24 @@ class FitTests(unittest.TestCase):
             self.assertEqual(rows[1]["起点读数mm"], "700")
             self.assertEqual(rows[1]["整组结论"], "通过")
 
+    def test_verify_fixed_scale_without_a_fit(self):
+        sample = measured().tests[0]
+        r = Result([sample], fixed_k=NOMINAL)
+        self.assertTrue(r.passed)
+        self.assertEqual(r.k, NOMINAL)
+        self.assertAlmostEqual(r.mean_residual, sample.last_mm-sample.prediction(r.k))
+        with self.assertRaises(ValueError):
+            Result(measured().samples, fixed_k=NOMINAL)
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError):
+                Store(d).save(r)
+            path = Path(d)/"test.csv"
+            r.export(path)
+            with path.open(encoding="utf-8-sig", newline="") as f:
+                k, tests, _ = check_report(csv.DictReader(f))
+            self.assertEqual(k, NOMINAL)
+            self.assertAlmostEqual(abs(tests[0][3]), r.max_residual)
+
 
 class ConfigTests(unittest.TestCase):
     def setUp(self):

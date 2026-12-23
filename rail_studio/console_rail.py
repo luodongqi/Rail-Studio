@@ -16,7 +16,7 @@ import tkinter as tk
 from tkinter import ttk,messagebox
 from rail_studio.experiment import record, live, enrich
 from rail_studio.settings_panel import Settings
-from rail_studio.original_control import Session,Task,connect,PERIOD,zone_inputs
+from rail_studio.original_control import Session,Task,connect,PERIOD,ZONE_KEYS,zone_inputs
 from rail_studio.curve_trace import CurveTrace
 from rail_studio.calibration import Store, NOMINAL, write_json
 from rail_studio.plc_link import LinkError, SlowRead
@@ -40,7 +40,7 @@ def single_writer(root):
             msvcrt.locking(lock.fileno(),msvcrt.LK_UNLCK,1)
 
 
-def trial(mode,task,stop,notify,root=ROOT):
+def trial(mode,task,stop,notify,root=ROOT,*,joint=None,checked_at=None):
     if mode=='monitor':
         folders=[]
         def stream():
@@ -60,6 +60,9 @@ def trial(mode,task,stop,notify,root=ROOT):
     with single_writer(root):
         if mode=='check':
             return _check(task,stop,notify,root)
+        if joint is not None:
+            joint.prepare(stop,notify,checked_at)
+            return _control(task,stop,notify,root,joint=joint)
         return _control(task,stop,notify,root)
 
 
@@ -81,7 +84,7 @@ def _check(task,stop,notify,root):
             device=connect()
             session=Session(device,task,stop)
             rows=session.rows
-            session.preflight()
+            session.preflight(manual=True)
             checked_at=time.monotonic()
             error=link_error=''
         except Exception as exc:
@@ -113,6 +116,8 @@ def _check(task,stop,notify,root):
     if not error and checked_at is not None:
         detail['checked_at']=checked_at
         detail['checked_inputs']=zone_inputs(rows[-1])
+        detail['checked_zones']=tuple(rows[-1][key] for key in ZONE_KEYS)
+        detail['checked_position']=rows[-1]['D100']
     return folder,detail
 
 
@@ -228,7 +233,7 @@ def start_timing(rows,commands,sign):
     return timing
 
 
-def _control(task,stop,notify,root):
+def _control(task,stop,notify,root,*,joint=None):
     device=connect()
     backup=None
     def save(old):
@@ -258,7 +263,10 @@ def _control(task,stop,notify,root):
         if task.ring:
             log=RingLog(task,stop,notify,root,info)
             session.notify=log.push
-        session.run()
+        if joint is None:
+            session.run()
+        else:
+            session.run(before_start=lambda: joint.before_start(stop))
     except Exception as exc:
         error=str(exc) or type(exc).__name__
         if isinstance(exc,LinkError):link_error=exc.kind
@@ -300,6 +308,8 @@ def _control(task,stop,notify,root):
     if log and log.observation:
         detail['curve_trace']=log.observation
     detail['start_timing']=start_timing(session.start_rows,session.log,task.sign)
+    if joint is not None:
+        detail.update(backup=backup, joint_session=joint.box.name, joint_request=joint.request_id)
     if folder:(folder/'trial.json').write_text(json.dumps(detail,ensure_ascii=False,indent=2),encoding='utf8')
     return folder,detail
 

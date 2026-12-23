@@ -18,7 +18,7 @@ class Counts:
     run: str
 
 
-def count_segment(rows, sign, run, require_auto=False):
+def count_segment(rows, sign, run, require_auto=False, max_hz=TRIAL_HZ):
     """Reject ambiguous sequences, including a second start or a stop-time reset."""
     if len(rows) < 11 or sign not in (-1, 1):
         raise ValueError("采样不足或方向无效")
@@ -53,13 +53,13 @@ def count_segment(rows, sign, run, require_auto=False):
             if before and p == before:
                 stale = True
                 continue
-        if active and (ended or r["D506"] * sign <= 0 or abs(r["D506"]) > TRIAL_HZ):
+        if active and (ended or r["D506"] * sign <= 0 or abs(r["D506"]) > max_hz):
             raise ValueError("多次启动、指令方向或频率异常")
         if auto and not active:
             ended = True
         if stale and p == before:
             raise ValueError("自动启动后未确认计数刷新")
-        limit = TRIAL_HZ*(dt + (.12 if stale else .04)) + 5
+        limit = max_hz*(dt + (.12 if stale else .04)) + 5
         stale = False
         step = (p-last)*sign
         if step < 0 or step > limit or (p == 0 and last != 0):
@@ -113,6 +113,8 @@ def capture(source, task, sign, stop, notify, root=ROOT):
                 plc.s.close()
     if source == CONTROL:
         task.check_calibration()
+        if task.calibration_speed is None or task.sign != sign:
+            raise ValueError("请先核对四区校准任务与方向")
         rows = []
         def collect(row):
             if "D100" in row:
@@ -125,7 +127,7 @@ def capture(source, task, sign, stop, notify, root=ROOT):
     else:
         raise ValueError("未知采集方式")
     # Parameter restoration happens after the final stable position.
-    motion = [r for r in rows if r["phase"] not in ("恢复前", "恢复后")]
-    if rows[-1]["D100"] != motion[-1]["D100"]:
+    motion = [r for r in rows if not r["phase"].startswith("四区恢复")]
+    if any(r["D100"] != motion[-1]["D100"] for r in rows[len(motion):]):
         raise ValueError("停车后计数发生变化，请重测")
-    return count_segment(motion, sign, run, require_auto=True)
+    return count_segment(motion, sign, run, require_auto=True, max_hz=max(TRIAL_HZ, task.hz))
