@@ -82,6 +82,21 @@ class JointFiles(unittest.TestCase):
             with self.assertRaises(JointError):
                 joint._active(dict(ack, **changes))
 
+    def test_scope_replacement_during_start_check(self):
+        joint = find_ready()
+        joint.deadline = time.monotonic() + 10
+        stop = Event()
+        (self.box / 'scope.json').unlink()
+        with self.assertRaisesRegex(JointError, 'scope.json'):
+            joint.before_start(stop)
+        self.assertIsNone(joint.accepted)
+
+        self.publish(state='acquiring', request_id=joint.request_id, segments=11)
+        status = (self.box / 'scope.json').read_text(encoding='utf8')
+        with patch.object(Path, 'read_text', side_effect=[FileNotFoundError(), PermissionError(), status]):
+            joint.before_start(stop)
+        self.assertEqual(joint.accepted['segments'], 11)
+
     def test_archive_preserves_names_hashes_and_existing_target(self):
         check = self.root / 'check_example'
         control = self.root / 'control_example'
@@ -96,6 +111,10 @@ class JointFiles(unittest.TestCase):
             archive_logs(self.out,check,control,'before_missing.json',{})
         self.assertFalse((self.out / 'rail_logs').exists())
         joint = find_ready()
+        self.publish(state='discarded', request_id=joint.request_id)
+        with self.assertRaisesRegex(JointError, '已弃用'):
+            joint.archive(check,control,dict(backup=backup))
+        self.assertFalse((self.out / 'rail_logs').exists())
         final = self.root / 'uxr_final'
         final.mkdir()
         self.publish(state='timing',request_id=joint.request_id,output_dir=str(final))

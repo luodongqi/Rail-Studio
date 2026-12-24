@@ -37,7 +37,18 @@ def _number(data, key):
 
 
 def _snapshot(box):
-    state = _read(box / 'scope.json')
+    # Older MATLAB workers can briefly remove or lock the name on replacement.
+    # Keep this short even at the final PLC check. Never reuse a previous state.
+    for attempt in range(3):
+        try:
+            state = _read(box / 'scope.json')
+            break
+        except (FileNotFoundError, PermissionError) as exc:
+            if attempt == 2:
+                raise JointError('无法读取 MATLAB 联合采集状态（scope.json），请检查采集端。') from exc
+            time.sleep(.005)
+        except (OSError, ValueError) as exc:
+            raise JointError(f'MATLAB 联合采集状态读取失败：{exc}') from exc
     if (state.get('protocol') != PROTOCOL or state.get('session_id') != box.name
             or state.get('transport') != 'tcpclient'):
         raise JointError('MATLAB 会话不匹配或不是实机采集。')
@@ -117,6 +128,7 @@ class JointCapture:
         command = self.box / 'start.json'
         if command.exists():
             raise JointError('本会话已提交过启动请求，不重复启动。')
+        self._check_stop(stop)
         request = dict(protocol=PROTOCOL, session_id=self.box.name,
                        request_id=self.request_id, sent_ms=_now_ms())
         # Local Windows rename is atomic and refuses an existing destination.
@@ -130,6 +142,7 @@ class JointCapture:
             state = _snapshot(self.box)
             if state.get('state') == 'acquiring':
                 if self._active(state):
+                    self._check_stop(stop)
                     notify({'joint': '已确认示波器在采集，开始导轨启动复核。'})
                     return
             elif state.get('state') not in ('ready', 'starting'):
@@ -176,6 +189,8 @@ class JointCapture:
             state = _snapshot(self.box)
             if state.get('request_id') != self.request_id:
                 raise JointError('采集会话已变更，未复制日志。')
+            if state.get('state') == 'discarded':
+                raise JointError('MATLAB 已弃用本次采集，跳过日志归档。')
             if state.get('state') in ('timing', 'downloading', 'complete', 'failed'):
                 folder = Path(state['output_dir'])
                 if folder.parent != self.initial.parent or not folder.name.startswith('uxr_'):
@@ -222,7 +237,10 @@ def archive_logs(destination, check, control, backup, manifest):
             if _sha256(copy) != digest:
                 raise JointError(f'复制校验失败 · {relative}')
             digests[relative.as_posix()] = digest
-        write_json(stage / 'experiment.json', dict(manifest, sha256=digests))
+        # The directory is published as a unit. Do not recreate a discarded parent.
+        (stage / 'experiment.json').write_text(
+            json.dumps(dict(manifest, sha256=digests), ensure_ascii=False, allow_nan=False, indent=2),
+            encoding='utf8')
         stage.rename(target)
     except Exception:
         shutil.rmtree(stage, ignore_errors=True)
